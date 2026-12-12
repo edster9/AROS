@@ -2298,6 +2298,37 @@ case "$target_os" in
         esac
         ;;
 
+    mirage2000)
+        dnl The Mirage 2000 (a home-built Amiga-style computer on a Gowin GW5AST
+        dnl FPGA): the Andes A25 (RV32IMAFDC) in Gowin's AE350, started by the
+        dnl Mirage 2000's boot ROM; like virt, M-mode and no MMU.
+        aros_flavour="standalone"
+        aros_target_arch="mirage2000"
+        aros_isa_flags="$""(ISA_RISCV_FLAGS)"
+        aros_shared_default="no"
+        llvm_target_cpu="RISCV"
+        aros_kernel_toolchain=$aros_toolchain
+        kernel_toolchain_c_compiler=$toolchain_c_compiler
+        kernel_toolchain_cxx_compiler=$toolchain_cxx_compiler
+        if test "$aros_kernel_toolchain" = "llvm"; then
+            aros_kernel_llvmwrapper=yes
+        fi
+        aros_enable_mmu=no
+        PLATFORM_RISCVMMODE="#define __AROSPLATFORM_RISCV_MMODE__"
+        case "$target_cpu" in
+            *riscv64*)
+                AC_MSG_ERROR("Unsupported CPU '$target_cpu' for mirage2000 (RV32 only)")
+                ;;
+            *riscv*)
+                aros_target_cpu="riscv"
+                aros_object_format="riscvelf_aros"
+                ;;
+            *)
+                AC_MSG_ERROR("Unsupported CPU '$target_cpu' for mirage2000")
+                ;;
+        esac
+        ;;
+
     virt)
         aros_flavour="standalone"
         aros_target_arch="virt"

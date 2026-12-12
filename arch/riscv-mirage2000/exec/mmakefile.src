@@ -1,0 +1,37 @@
+
+include $(SRCDIR)/config/aros.cfg
+
+CFILES          := \
+        cachecleare \
+        cacheclearu
+
+# The mirage2000 platform builds the native RISC-V code (riscv-native).
+#MM- kernel-exec-mirage2000 : kernel-exec-native-riscv
+#MM- kernel-exec-mirage2000-quick : kernel-exec-native-riscv-quick
+#MM- kernel-exec-mirage2000-linklib : kernel-exec-native-riscv-linklib
+#MM- kernel-exec-mirage2000-set-archincludes : kernel-exec-native-riscv-set-archincludes
+
+%set_archincludes mainmmake=kernel-exec maindir=rom/exec \
+  modname=exec pri=2 arch=mirage2000-riscv \
+  includes="-I$(SRCDIR)/$(CURDIR)"
+
+%get_archincludes modname=kernel \
+    includeflag=TARGET_KERNEL_INCLUDES maindir=rom/kernel
+
+%get_archincludes modname=exec \
+    includeflag=TARGET_EXEC_INCLUDES maindir=rom/exec
+
+PRIV_EXEC_INCLUDES = \
+    $(TARGET_EXEC_INCLUDES) \
+    -I$(SRCDIR)/rom/exec \
+    $(TARGET_KERNEL_INCLUDES) \
+    -I$(SRCDIR)/rom/kernel
+
+USER_INCLUDES     := $(PRIV_EXEC_INCLUDES)
+USER_AFLAGS     := $(PRIV_EXEC_INCLUDES) -I$(GENINCDIR)
+
+%build_archspecific \
+  mainmmake=kernel-exec maindir=rom/exec arch=mirage2000-riscv \
+  files=$(CFILES) modname=exec
+
+%common

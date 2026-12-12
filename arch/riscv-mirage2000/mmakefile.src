@@ -1,0 +1,9 @@
+
+include $(SRCDIR)/config/aros.cfg
+
+# Platform home for the mirage2000-riscv target: the Mirage 2000 (a
+# home-built Amiga-style computer on a Gowin GW5AST FPGA): the Andes A25
+# (RV32IMAFDC) in Gowin's AE350, the kernel loaded by the Mirage 2000's boot
+# ROM as a Kickstart image and running in M-mode with no MMU.
+
+%common
