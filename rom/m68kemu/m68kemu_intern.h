@@ -231,6 +231,14 @@ struct M68KEmuContext
     ULONG   plane_rows;
     ULONG   plane_depth;
     APTR    plane_screen;       /* struct Screen * (native) */
+    /* A screen opened on a BitMap of the program's own (SA_BitMap or
+       CUSTOMBITMAP) shows the requested width x height of its planes, which
+       need not be contiguous; m68k_screen_bitmap_flush() pushes the words
+       changed since the copy of them last shown (m68kemu_thunks.c). */
+    APTR    cbm_screen;         /* struct Screen * (native) */
+    ULONG   cbm_planes[8];
+    ULONG   cbm_bpr, cbm_depth, cbm_width, cbm_height;
+    ULONG   cbm_copy;           /* containment: the shown planes, then a row of pens */
     struct M68KBitmapPlanes *bitmap_planes;  /* AllocBitMap planes shared with containment */
     ULONG   pubscreen_list;     /* the program's copy of the public screen list */
     UWORD   pubscreen_locks;    /* LockPubScreenList() calls not yet unlocked */
@@ -406,6 +414,9 @@ struct M68KEmuContext
     /* Containment copies of ReadArgs() results, freed by FreeArgs() */
     #define M68KEMU_MAX_RDARGS 16
     struct { struct RDArgs *rd; ULONG addr; ULONG size; } rdargs_blocks[M68KEMU_MAX_RDARGS];
+    /* 68k copies made by NewFontContents(), freed only by DisposeFontContents() */
+    #define M68KEMU_MAX_FONTCONTENTS 64
+    ULONG   font_contents[M68KEMU_MAX_FONTCONTENTS];
     ULONG   seg_start;
 
     ULONG   stack_top;
@@ -544,12 +555,14 @@ ULONG m68k_fh_project(struct M68KEmuContext *ctx, BPTR native);
 ULONG m68k_fh_stream(struct M68KEmuContext *ctx, BPTR native);
 BOOL  m68k_fh_close(struct M68KEmuContext *ctx, ULONG handle);
 BOOL  m68k_fh_putmsg(struct M68KEmuContext *ctx, ULONG port, ULONG msg);
+BOOL  m68k_sendpkt_program(struct M68KEmuContext *ctx, ULONG packet, ULONG port, ULONG reply);
 struct M68KFileHandle *m68k_fh_port(struct M68KEmuContext *ctx, ULONG port);
 struct MsgPort *m68k_port_in(struct M68KEmuContext *ctx, ULONG port);
 BOOL  m68k_port_remembered(struct M68KEmuContext *ctx, ULONG port);
 ULONG m68k_native_out(struct M68KEmuContext *ctx, APTR p);
 void  m68k_low_write_trap(struct M68KEmuContext *ctx, ULONG addr, const char *who);
 void  m68k_planar_touch(struct M68KEmuContext *ctx, ULONG addr, ULONG nbytes);
+void  m68k_screen_bitmap_flush(struct M68KEmuContext *ctx);
 void  m68k_window_flags_in(struct M68KEmuContext *ctx);
 ULONG m68k_wait_sigs(struct M68KEmuContext *ctx, ULONG sigs);        /* m68kemu_tasks.c */
 void  m68k_delay_ticks(struct M68KEmuContext *ctx, ULONG ticks);
@@ -621,6 +634,7 @@ ULONG m68k_port_getmsg(struct M68KEmuContext *ctx, ULONG mport);
 ULONG m68k_port_wait(struct M68KEmuContext *ctx, ULONG mport);
 void  m68k_deliver(struct M68KEmuContext *ctx, ULONG mport, ULONG mmsg, UBYTE type);
 struct MsgPort *m68k_port_twin(struct M68KEmuContext *ctx, ULONG mport, BOOL *own);
+BOOL  m68k_port_has_twin(struct M68KEmuContext *ctx, ULONG mport);
 void  m68k_port_twin_pin(struct M68KEmuContext *ctx, struct MsgPort *port);
 void  m68k_port_twins_freed(struct M68KEmuContext *ctx, ULONG start, ULONG end);
 void  m68k_port_twins_cleanup(struct M68KEmuContext *ctx);
@@ -765,6 +779,10 @@ void   M68KEmu_GuestObjectsFreed(struct M68KEmuContext *ctx, ULONG start, ULONG 
 IPTR   M68KEmu_GuestValue(struct M68KEmuContext *ctx, ULONG v, IPTR d);   /* m68kemu_boopsi.c: d, or 0 for an object a 68k class made */
 void   M68KEmu_HeapFree(struct M68KEmuContext *ctx, ULONG addr, ULONG size);
 ULONG  M68KEmu_HeapAvail(struct M68KEmuContext *ctx, ULONG reqs);
+#ifndef HIDD_BM_PAD_MAGIC
+#define HIDD_BM_PAD_MAGIC 0x6148   /* RDT2: as hidd/gfx.h, the pad of a HIDD (RTG) BitMap */
+#endif
+
 struct BitMap *m68k_bitmap_in(struct M68KEmuContext *ctx, ULONG mb, struct BitMap *scratch);
 BOOL m68k_bitmap_classic_planar(const struct BitMap *bm);
 BOOL m68k_bitmap_snapshot(struct M68KEmuContext *ctx, ULONG *planes, ULONG *planesize,

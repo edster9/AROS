@@ -266,6 +266,16 @@ struct MsgPort *m68k_port_twin(struct M68KEmuContext *ctx, ULONG mport, BOOL *ow
     return port;
 }
 
+/* A port in program memory that has a native twin, as its shadow: it
+   takes a message in a carrier like a port from CreateMsgPort() */
+BOOL m68k_port_has_twin(struct M68KEmuContext *ctx, ULONG mport)
+{
+    for (ULONG i = 0; i < (ULONG)ctx->num_shadows; i++)
+        if (ctx->shadow_map[i].m68k_addr == mport)
+            return ctx->shadow_map[i].type == SHADOW_PORT_TWIN && ctx->shadow_map[i].native_ptr;
+    return FALSE;
+}
+
 /* Mark a port twin that an untracked native holder (Window->UserPort,
    commodities object, WBStartup carrier, SendPkt) adopted: if its guest block
    is freed it is still forgotten and disarmed, but it stays allocated past
@@ -666,8 +676,9 @@ static IPTR dev_BeginIO(struct M68KEmuContext *ctx, void *cpu)
 static IPTR dev_AbortIO(struct M68KEmuContext *ctx, void *cpu)
 {
     struct M68KIoMap *m = io_find(ctx, M68KEmu_GetA(cpu, 1));
-    /* only a request in flight: aborting an idle one is a no-op on AmigaOS */
-    if (m && m->pending && (m->kind == DEV_AUDIO || m->native->io_Unit) &&
+    /* only a request in flight: aborting an idle one is a no-op on AmigaOS;
+       timer.device encodes UNIT_MICROHZ (0) as io_Unit == NULL */
+    if (m && m->pending && (m->kind == DEV_AUDIO || m->kind == DEV_TIMER || m->native->io_Unit) &&
         !CheckIO(m->native))
         AbortIO(m->native);
     return 0;
@@ -1676,8 +1687,9 @@ IPTR m68k_WaitIO(struct M68KEmuContext *ctx, void *cpu)
 IPTR m68k_AbortIO(struct M68KEmuContext *ctx, void *cpu)
 {
     struct M68KIoMap *m = io_find(ctx, M68KEmu_GetA(cpu, 1));
-    /* only a request in flight: aborting an idle one is a no-op on AmigaOS */
-    if (m && m->pending && (m->kind == DEV_AUDIO || m->native->io_Unit) &&
+    /* only a request in flight: aborting an idle one is a no-op on AmigaOS;
+       timer.device encodes UNIT_MICROHZ (0) as io_Unit == NULL */
+    if (m && m->pending && (m->kind == DEV_AUDIO || m->kind == DEV_TIMER || m->native->io_Unit) &&
         !CheckIO(m->native))
         AbortIO(m->native);
     return 0;

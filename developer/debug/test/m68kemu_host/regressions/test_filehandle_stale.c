@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* POSIX, used by proc_name() in m68kemu_tasks.c; glibc hides it in strict C99 mode */
+size_t strnlen(const char *s, size_t maxlen);
+
 typedef uint8_t UBYTE;
 typedef uint16_t UWORD;
 typedef uint32_t ULONG;
@@ -90,6 +93,7 @@ struct M68KEmuContext {
     LONG num_children;
     APTR native_procs[8];
     ULONG entry_point, seg_start;
+    char program_name[32];
 };
 
 static unsigned checks, failures, native_calls, closes, log_count;

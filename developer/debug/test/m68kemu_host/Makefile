@@ -237,6 +237,18 @@ test-filehandle-packets-sanitize:
 
 .PHONY: test-filehandle-packets test-filehandle-packets-sanitize
 
+# DOS SendPkt with a packet and ports in program memory.
+SENDPKT_PROGRAM_PACKET_ARGS ?=
+test: test-sendpkt-program-packet
+
+test-sendpkt-program-packet:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_filehandle_packets.py" --cc "$(CC)" --sendpkt $(SENDPKT_PROGRAM_PACKET_ARGS)
+
+test-sendpkt-program-packet-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_filehandle_packets.py" --cc "$(CC)" --sendpkt --sanitize $(SENDPKT_PROGRAM_PACKET_ARGS)
+
+.PHONY: test-sendpkt-program-packet test-sendpkt-program-packet-sanitize
+
 # Stale FileHandle BPTRs after Close() never reach native DOS as guest memory.
 FILEHANDLE_STALE_ARGS ?=
 test: test-filehandle-stale test-filehandle-stale-sanitize
@@ -424,6 +436,17 @@ test-bitmap-result-sanitize:
 
 .PHONY: test-bitmap-result test-bitmap-result-sanitize
 
+UPDATE_BITMAP_ARGS ?=
+test: test-update-bitmap test-update-bitmap-sanitize
+
+test-update-bitmap:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_update_bitmap.py" --cc "$(CC)" $(UPDATE_BITMAP_ARGS)
+
+test-update-bitmap-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_update_bitmap.py" --cc "$(CC)" --sanitize $(UPDATE_BITMAP_ARGS)
+
+.PHONY: test-update-bitmap test-update-bitmap-sanitize
+
 ALLOC_RASTER_ARGS ?=
 test: test-alloc-raster test-alloc-raster-sanitize
 
@@ -444,6 +467,17 @@ test-bitmap-scale-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_bitmap_scale.py" --cc "$(CC)" --sanitize $(BITMAP_SCALE_ARGS)
 
 .PHONY: test-bitmap-scale test-bitmap-scale-sanitize
+
+ALLOC_SPRITE_DATA_ARGS ?=
+test: test-alloc-sprite-data test-alloc-sprite-data-sanitize
+
+test-alloc-sprite-data:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_alloc_sprite_data.py" --cc "$(CC)" $(ALLOC_SPRITE_DATA_ARGS)
+
+test-alloc-sprite-data-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_alloc_sprite_data.py" --cc "$(CC)" --sanitize $(ALLOC_SPRITE_DATA_ARGS)
+
+.PHONY: test-alloc-sprite-data test-alloc-sprite-data-sanitize
 
 DATATYPES_RDT1_ARGS ?=
 test: test-datatypes-rdt1
@@ -478,6 +512,17 @@ test-preferences-fields-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_preferences_fields.py" --cc "$(CC)" --sanitize $(PREFERENCES_FIELDS_ARGS)
 
 .PHONY: test-preferences-fields test-preferences-fields-sanitize
+
+CHANGE_VP_BITMAP_ARGS ?=
+test: test-change-vp-bitmap test-change-vp-bitmap-sanitize
+
+test-change-vp-bitmap:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_change_vp_bitmap.py" --cc "$(CC)" $(CHANGE_VP_BITMAP_ARGS)
+
+test-change-vp-bitmap-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_change_vp_bitmap.py" --cc "$(CC)" --sanitize $(CHANGE_VP_BITMAP_ARGS)
+
+.PHONY: test-change-vp-bitmap test-change-vp-bitmap-sanitize
 
 # Generated shadow layouts follow the build: ordinary fixture in test, sanitizer optional.
 SHADOW_LAYOUTS_ARGS ?=
@@ -1361,3 +1406,63 @@ test-menu-strip-lifecycle-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_menu_strip_lifecycle.py" --cc "$(CC)" --sanitize $(MENU_STRIP_LIFECYCLE_ARGS)
 
 .PHONY: test-menu-strip-lifecycle test-menu-strip-lifecycle-sanitize
+
+# Unit-0 timer.device AbortIO (io_Unit == NULL).
+TIMER_UNIT0_ABORTIO_ARGS ?=
+test: test-timer-unit0-abortio
+
+test-timer-unit0-abortio:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_timer_unit0_abortio.py" --cc "$(CC)" $(TIMER_UNIT0_ABORTIO_ARGS)
+
+test-timer-unit0-abortio-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_timer_unit0_abortio.py" --cc "$(CC)" --sanitize $(TIMER_UNIT0_ABORTIO_ARGS)
+
+.PHONY: test-timer-unit0-abortio test-timer-unit0-abortio-sanitize
+
+# diskfont AvailFonts buffer layout.
+AVAILFONTS_ARGS ?=
+test: test-availfonts test-availfonts-sanitize
+
+test-availfonts:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_availfonts.py" --cc "$(CC)" $(AVAILFONTS_ARGS)
+
+test-availfonts-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_availfonts.py" --cc "$(CC)" --sanitize $(AVAILFONTS_ARGS)
+
+.PHONY: test-availfonts test-availfonts-sanitize
+
+# diskfont NewFontContents: a copy the program can read.
+NEWFONTCONTENTS_ARGS ?=
+test: test-newfontcontents test-newfontcontents-sanitize
+
+test-newfontcontents:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_newfontcontents.py" --cc "$(CC)" $(NEWFONTCONTENTS_ARGS)
+
+test-newfontcontents-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_newfontcontents.py" --cc "$(CC)" --sanitize $(NEWFONTCONTENTS_ARGS)
+
+.PHONY: test-newfontcontents test-newfontcontents-sanitize
+
+# Intuition SetEditHook must not install a 68k program's hook in the native input task.
+SETEDITHOOK_ARGS ?=
+test: test-setedithook test-setedithook-sanitize
+
+test-setedithook:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setedithook.py" --cc "$(CC)" $(SETEDITHOOK_ARGS)
+
+test-setedithook-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_setedithook.py" --cc "$(CC)" --sanitize $(SETEDITHOOK_ARGS)
+
+.PHONY: test-setedithook test-setedithook-sanitize
+
+# Screens opened on the program's own BitMap: ordinary and sanitizer fixture in test.
+SCREEN_CUSTOM_BITMAP_ARGS ?=
+test: test-screen-custom-bitmap test-screen-custom-bitmap-sanitize
+
+test-screen-custom-bitmap:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_screen_custom_bitmap.py" --cc "$(CC)" $(SCREEN_CUSTOM_BITMAP_ARGS)
+
+test-screen-custom-bitmap-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_screen_custom_bitmap.py" --cc "$(CC)" --sanitize $(SCREEN_CUSTOM_BITMAP_ARGS)
+
+.PHONY: test-screen-custom-bitmap test-screen-custom-bitmap-sanitize

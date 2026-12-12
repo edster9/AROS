@@ -38,8 +38,11 @@
 #include <proto/keymap.h>
 #include <proto/iffparse.h>
 #include <cybergraphx/cybergraphics.h>
+#include <diskfont/diskfont.h>
+#include <diskfont/diskfonttag.h>
 #include <graphics/layers.h>
 #include <graphics/scale.h>
+#include <graphics/sprite.h>
 #include <graphics/text.h>
 #include <intuition/intuition.h>
 #include <intuition/screens.h>
@@ -1852,6 +1855,8 @@ void m68k_window_flags_in(struct M68KEmuContext *ctx)
         m68k_write32(ctx, mw + M68K_WIN_FLAGS, w->Flags);
         m68k_write32(ctx, mw + M68K_WIN_FLAGS_SYNC, w->Flags);
     }
+    /* what the program drew into the planes of a screen on its own BitMap */
+    m68k_screen_bitmap_flush(ctx);
 }
 
 static IPTR thunk_exec_GetMsg(struct M68KEmuContext *ctx, void *cpu)
@@ -4299,16 +4304,31 @@ static IPTR thunk_dos_ErrorReport_m(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)ErrorReport((LONG)THUNK_D(1), type, arg1, m68k_port_in(ctx, THUNK_D(4)));
 }
 
-/* -246: SendPkt(D1=packet, D2=port, D3=replyport) */
+/* -246: SendPkt(D1=packet, D2=port, D3=replyport): a native packet goes
+   to native SendPkt(), one in program memory to m68k_sendpkt_program() */
 static IPTR thunk_dos_SendPkt(struct M68KEmuContext *ctx, void *cpu)
 {
     struct DosPacket *dp = (struct DosPacket *)dos_native_object(ctx, THUNK_D(1));
     struct MsgPort *port = (struct MsgPort *)dos_native_object(ctx, THUNK_D(2));
     struct MsgPort *reply = (struct MsgPort *)dos_native_object(ctx, THUNK_D(3));
 
-    if (!dp || !port || !reply)
+    if (!dp)
     {
-        m68k_log(ctx, "%s: SendPkt of a packet or port in the program's memory is not supported yet",
+        if (m68k_sendpkt_program(ctx, THUNK_D(1), THUNK_D(2), THUNK_D(3)))
+            return 0;
+        if (msgport_is_embedded_proc_port(ctx, THUNK_D(2)) ||
+            msgport_is_embedded_proc_port(ctx, THUNK_D(3)))
+            m68k_log(ctx, "%s: SendPkt refused: a process's pr_MsgPort is not served as a "
+                     "SendPkt port yet", ctx->program_name[0] ? ctx->program_name : "68k program");
+        else
+            m68k_log(ctx, "%s: SendPkt refused: a packet, message or port that is not valid, "
+                     "or a native port the program did not make",
+                     ctx->program_name[0] ? ctx->program_name : "68k program");
+        return 0;
+    }
+    if (!port || !reply)
+    {
+        m68k_log(ctx, "%s: SendPkt refused: a native packet with a port that is not native",
                  ctx->program_name[0] ? ctx->program_name : "68k program");
         return 0;
     }
@@ -4706,6 +4726,7 @@ struct screen_req
     UBYTE dpen, bpen;
     UWORD type;
     CONST_STRPTR title;
+    ULONG bitmap;               /* the program's BitMap to open on, or 0 */
 };
 
 static void newscreen_in(struct M68KEmuContext *ctx, ULONG ns, struct screen_req *r)
@@ -4721,6 +4742,9 @@ static void newscreen_in(struct M68KEmuContext *ctx, ULONG ns, struct screen_req
     r->bpen   = ctx->mem[ns + M68K_NS_BLOCKPEN];
     r->type   = m68k_read16(ctx, ns + M68K_NS_TYPE);
     r->title  = m68k_title ? (CONST_STRPTR)m68k_to_host(ctx, m68k_title) : NULL;
+    r->bitmap = 0;
+    if ((r->type & CUSTOMBITMAP) && m68k_in_mem(ctx, ns, M68K_NS_CUSTOMBITMAP + 4))
+        r->bitmap = m68k_read32(ctx, ns + M68K_NS_CUSTOMBITMAP);
 }
 
 static ULONG open_screen(struct M68KEmuContext *ctx, const struct screen_req *r, struct TagItem *more);
@@ -4739,7 +4763,7 @@ static IPTR thunk_intuition_OpenScreen(struct M68KEmuContext *ctx, void *cpu)
    override the NewScreen; those carrying 68k data are converted */
 static IPTR thunk_intuition_OpenScreenTagList(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct screen_req r = { 0, 0, 640, 480, 8, 0, 1, CUSTOMSCREEN, NULL };
+    struct screen_req r = { 0, 0, 0, 0, 8, 0, 1, CUSTOMSCREEN, NULL, 0 };
     struct TagItem t[24];
     APTR owned[4] = { NULL, NULL, NULL, NULL };
     ULONG state = THUNK_A(1), ti, errp = 0, ms;
@@ -4770,6 +4794,7 @@ static IPTR thunk_intuition_OpenScreenTagList(struct M68KEmuContext *ctx, void *
             t[n].ti_Tag = tag;
             t[n++].ti_Data = (IPTR)(data == 1 ? LAYERS_NOBACKFILL : LAYERS_BACKFILL);
             break;
+        case SA_BitMap:    r.bitmap = data; break;
         case SA_PubName:
             if (m68k_in_mem(ctx, data, 1) && no < 4)
             {
@@ -4875,6 +4900,80 @@ static IPTR thunk_intuition_OpenScreenTagList(struct M68KEmuContext *ctx, void *
     return ms;
 }
 
+/* The screen on the program's own BitMap is closed or replaced: forget its
+   planes, which stay the program's, and the copy of them last shown */
+static void screen_bitmap_drop(struct M68KEmuContext *ctx)
+{
+    if (ctx->cbm_copy)
+        M68KEmu_HeapFree(ctx, ctx->cbm_copy,
+                         ctx->cbm_depth * ctx->cbm_height * ((ctx->cbm_width + 15) / 16) * 2 + ctx->cbm_width);
+    ctx->cbm_copy = 0;
+    ctx->cbm_screen = NULL;
+}
+
+/* A BitMap of the program's own to open a screen on (SA_BitMap, or
+   CUSTOMBITMAP with ns_CustomBitMap): classic planes in its memory, depth 1
+   to 8, covering the requested size or the native screen size on a defaulted
+   axis. sc_BitMap gets its header and plane pointers. The copy starts as
+   colour 0, which the new screen shows, so the first flush pushes what the
+   planes hold within the native screen. */
+static BOOL screen_bitmap_in(struct M68KEmuContext *ctx, ULONG ms, struct Screen *scr,
+                             ULONG mbm, WORD req_w, WORD req_h)
+{
+    if (req_w <= 0) req_w = scr->Width;
+    if (req_h <= 0) req_h = scr->Height;
+    if (req_w <= 0 || req_h <= 0 || req_w > 16384 || req_h > 16384)
+        return FALSE;
+    if (!m68k_in_mem(ctx, mbm, 40) || shadow_lookup(ctx, mbm))
+        return FALSE;
+
+    ULONG width = (ULONG)req_w, height = (ULONG)req_h;
+    ULONG row_bytes = ((width + 15) / 16) * 2;
+    ULONG stride = m68k_read16(ctx, mbm);
+    ULONG depth = ctx->mem[mbm + 5];
+    if (depth < 1 || depth > 8 || m68k_read16(ctx, mbm + 2) < height)
+        return FALSE;
+
+    ULONG planes[8] = { 0 };
+    for (ULONG i = 0; i < depth; i++)
+        planes[i] = m68k_read32(ctx, mbm + 8 + 4 * i);
+
+    ULONG plane_row = stride;
+    if ((ctx->mem[mbm + 4] & BMF_INTERLEAVED) && depth > 1)
+    {
+        /* The distance between planes gives one plane's row size. The
+           header's stride advances to the next row of the same plane. */
+        if (planes[1] <= planes[0])
+            return FALSE;
+        plane_row = planes[1] - planes[0];
+        if (plane_row > stride || plane_row * depth != stride)
+            return FALSE;
+        for (ULONG i = 2; i < depth; i++)
+            if (planes[i] < planes[0] || planes[i] - planes[0] != i * plane_row)
+                return FALSE;
+    }
+    if (row_bytes > plane_row)
+        return FALSE;
+    ULONG plane_span = stride * (height - 1) + row_bytes;
+    for (ULONG i = 0; i < depth; i++)
+        if (!m68k_in_mem(ctx, planes[i], plane_span))
+            return FALSE;
+
+    ULONG size = depth * height * row_bytes + width;
+    ULONG copy = M68KEmu_HeapAlloc(ctx, size, 0);
+    if (!copy)
+        return FALSE;
+    memset(ctx->mem + copy, 0, size);
+    screen_bitmap_drop(ctx);            /* an earlier such screen stops following its planes */
+    memcpy(ctx->mem + ms + M68K_SCR_BITMAP, ctx->mem + mbm, 40);
+    memcpy(ctx->cbm_planes, planes, sizeof(planes));
+    ctx->cbm_bpr = stride; ctx->cbm_depth = depth;
+    ctx->cbm_width = width; ctx->cbm_height = height;
+    ctx->cbm_copy = copy; ctx->cbm_screen = scr;
+    m68k_screen_bitmap_flush(ctx);
+    return TRUE;
+}
+
 static ULONG open_screen(struct M68KEmuContext *ctx, const struct screen_req *r, struct TagItem *more)
 {
     WORD left = r->left, top = r->top, width = r->width, height = r->height, depth = r->depth;
@@ -4927,8 +5026,9 @@ static ULONG open_screen(struct M68KEmuContext *ctx, const struct screen_req *r,
        only, and a new screen's untouched area would keep whatever the
        framebuffer held (the boot console). With LAYERS_NOBACKFILL too:
        native leaves the screen alone there to keep a bitmap passed with
-       SA_BitMap, but that tag is not bridged and the screen always gets a
-       fresh native bitmap. */
+       SA_BitMap, but the program's SA_BitMap is not passed on: the native
+       screen always gets a fresh bitmap, and a program's own BitMap is
+       shown through m68k_screen_bitmap_flush() below. */
     SetRast(&scr->RastPort, 0);
 
     /* Allocate full m68k Screen (346 bytes) */
@@ -4957,10 +5057,26 @@ static ULONG open_screen(struct M68KEmuContext *ctx, const struct screen_req *r,
     rp_state_out(ctx, ms + M68K_SCR_RASTPORT, &scr->RastPort, TRUE);
     m68k_screen_extras(ctx, ms, scr);
 
-    /* sc_BitMap (offset 184): real planes of the size the program asked
-       for, so code that draws into the bitplanes has somewhere to draw;
-       m68k_planar_touch() mirrors each written word onto the screen. */
+    /* sc_BitMap (offset 184): the program's own BitMap when it gave one,
+       shown by m68k_screen_bitmap_flush() whenever the program waits, as
+       native graphics code draws into its planes without the CPU; else real
+       planes of the size the program asked for, so code that draws into the
+       bitplanes has somewhere to draw; m68k_planar_touch() mirrors each
+       written word onto the screen. */
+    if (r->bitmap && screen_bitmap_in(ctx, ms, scr, r->bitmap, r->width, r->height))
     {
+        m68k_write16(ctx, ms + M68K_SCR_FLAGS, scr->Flags | CUSTOMBITMAP);
+        m68k_write32(ctx, ms + M68K_SCR_RASTPORT + 4, ms + M68K_SCR_BITMAP);  /* rp_BitMap */
+        if (ctx->trace_calls)
+            bug("[m68kemu] OpenScreen %08lx on the program's BitMap %08lx: depth %lu, %lu bytes per row, %lu rows\n",
+                (unsigned long)ms, (unsigned long)r->bitmap, (unsigned long)ctx->cbm_depth,
+                (unsigned long)ctx->cbm_bpr, (unsigned long)m68k_read16(ctx, r->bitmap + 2));
+    }
+    else
+    {
+        if (r->bitmap && ctx->trace_calls)
+            bug("[m68kemu] OpenScreen %08lx on fresh planes: the program's BitMap %08lx does not qualify\n",
+                (unsigned long)ms, (unsigned long)r->bitmap);
         ULONG bpr = (ULONG)((width + 15) / 16) * 2, rows = (ULONG)height, d = (ULONG)(depth > 8 ? 8 : depth > 0 ? depth : 1);
         ULONG psize = bpr * rows, i;
         ULONG base = (d <= 8 && psize) ? M68KEmu_HeapAlloc(ctx, psize * d, 0) : 0;
@@ -5016,6 +5132,8 @@ static IPTR thunk_intuition_CloseScreen(struct M68KEmuContext *ctx, void *cpu)
         if (!ok)
             return FALSE;
         pens_forget(ctx, cm);
+        if (ctx->cbm_screen == scr)
+            screen_bitmap_drop(ctx);
         if (ctx->plane_screen == scr)
         {
             if (ctx->plane_base)
@@ -8535,6 +8653,18 @@ static IPTR thunk_intuition_UnlockPubScreenList_m(struct M68KEmuContext *ctx, vo
     return 0;
 }
 
+/* intuition -492: SetEditHook(A0=hook) is not passed on. The hook would
+   become the edit hook of every string gadget in the system, and the input
+   handler would call its 68k code as native code. Answers no previous hook,
+   so the program restores with NULL, which is not passed on either: native
+   would put back the default hook over one another program installed. */
+static IPTR thunk_intuition_SetEditHook_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    (void)cpu;
+    return 0;
+}
+
 const struct M68KThunkEntry m68kemu_thunks_intuition_manual[] = {
     { 84,  thunk_intuition_CurrentTime_m },
     { 126, thunk_intuition_GetDefPrefs_m },
@@ -8543,6 +8673,7 @@ const struct M68KThunkEntry m68kemu_thunks_intuition_manual[] = {
     { 324, thunk_intuition_SetPrefs_m },
     { 618, thunk_intuition_DrawImageState_m },
     { 474, thunk_intuition_QueryOverscan_m },
+    { 492, thunk_intuition_SetEditHook_m },
     { 264, thunk_intuition_SetMenuStrip_t },
     { 702, thunk_intuition_SetMenuStrip_t },
     { 54,  thunk_intuition_ClearMenuStrip_t },
@@ -8825,11 +8956,17 @@ static IPTR thunk_exec_Deallocate_m(struct M68KEmuContext *ctx, void *cpu)
 
 /* -960: GetBitMapAttr(A0=bitmap, D1=attribute): a native bitmap answers for
    itself; a BitMap in the program's memory (its own, or a screen's 68k
-   view) from its fields */
+   view) from its fields. The sc_BitMap of a screen opened on the program's
+   own BitMap holds that BitMap's header, so it answers from its fields
+   too, not from the native screen's bitmap. */
 static IPTR thunk_gfx_GetBitMapAttr_m(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG mb = THUNK_A(0), attr = THUNK_D(1);
-    struct BitMap *bm = m68k_bitmap_in(ctx, mb, NULL);
+    struct BitMap *bm = NULL;
+
+    if (!ctx->cbm_screen || mb < M68K_SCR_BITMAP ||
+        shadow_lookup(ctx, mb - M68K_SCR_BITMAP) != ctx->cbm_screen)
+        bm = m68k_bitmap_in(ctx, mb, NULL);
 
     if (bm)
         return GetBitMapAttr(bm, attr);
@@ -8839,8 +8976,11 @@ static IPTR thunk_gfx_GetBitMapAttr_m(struct M68KEmuContext *ctx, void *cpu)
     {
     case BMA_HEIGHT: return m68k_read16(ctx, mb + 2);
     case BMA_DEPTH:  return ctx->mem[mb + 5];
-    case BMA_WIDTH:  return (ULONG)m68k_read16(ctx, mb) * 8;
-    case BMA_FLAGS:  return ctx->mem[mb + 4] & (BMF_DISPLAYABLE | BMF_INTERLEAVED);
+    case BMA_WIDTH:  /* as graphics answers: an interleaved row holds every plane */
+        if ((ctx->mem[mb + 4] & BMF_INTERLEAVED) && ctx->mem[mb + 5])
+            return (ULONG)m68k_read16(ctx, mb) * 8 / ctx->mem[mb + 5];
+        return (ULONG)m68k_read16(ctx, mb) * 8;
+    case BMA_FLAGS:  return ctx->mem[mb + 4] & (BMF_DISPLAYABLE | BMF_INTERLEAVED | BMF_STANDARD);
     }
     return 0;
 }
@@ -9098,6 +9238,105 @@ static IPTR thunk_gfx_FreeBitMap_m(struct M68KEmuContext *ctx, void *cpu)
             break;
         }
     return 0;
+}
+
+/* -1020: AllocSpriteDataA(A2=bitmap, A1=tagList) -> D0=ExtSprite handle.
+   Parse SPRITEA_* tags directly as numbers, resolve a 68k BitMap via
+   m68k_bitmap_in() when SPRITEA_OldDataFormat is absent or FALSE, and copy
+   big-endian old-format sprite words into host order when TRUE. */
+static IPTR thunk_gfx_AllocSpriteDataA_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG mbm = THUNK_A(2), mtags = THUNK_A(1);
+    struct TagItem tags[7];
+    ULONG ntags = 0, height = 0;
+    BOOL have_width = FALSE, have_xrep = FALSE, have_yrep = FALSE;
+    BOOL have_height = FALSE, have_attached = FALSE, have_old = FALSE;
+    BOOL old_data = FALSE;
+    ULONG width = 0, attached = 0;
+    LONG xrep = 0, yrep = 0;
+    struct ExtSprite *ret = NULL;
+
+    if (!mbm)
+        return 0;
+    if (mtags)
+    {
+        ULONG state = mtags, ti, guard = 0;
+        if (!m68k_in_mem(ctx, mtags, 8))
+            return 0;
+        while ((ti = m68k_next_tag(ctx, &state)) != 0)
+        {
+            ULONG tag, data;
+            if (++guard > 1024)
+                return 0;
+            tag = m68k_read32(ctx, ti);
+            data = m68k_read32(ctx, ti + 4);
+            switch (tag)
+            {
+            case SPRITEA_Width:         have_width = TRUE; width = data; break;
+            case SPRITEA_XReplication:  have_xrep = TRUE; xrep = (LONG)data; break;
+            case SPRITEA_YReplication:  have_yrep = TRUE; yrep = (LONG)data; break;
+            case SPRITEA_OutputHeight:  have_height = TRUE; height = data; break;
+            /* native fails as soon as any of these items is non-zero */
+            case SPRITEA_Attached:      have_attached = TRUE; if (data) attached = data; break;
+            case SPRITEA_OldDataFormat: have_old = TRUE; old_data = (data != 0); break;
+            default: break;
+            }
+        }
+        /* Native AllocSpriteDataA() shifts SCALE_NORMAL by +/-xrep and +/-yrep;
+           reject out-of-range replication values before they hit shift UB or 0. */
+        if ((have_xrep && (xrep < -2 || xrep > 2)) ||
+            (have_yrep && (yrep < -2 || yrep > 2)))
+            return 0;
+        if (have_width)                { tags[ntags].ti_Tag = SPRITEA_Width;         tags[ntags++].ti_Data = (IPTR)width; }
+        if (have_xrep)                 { tags[ntags].ti_Tag = SPRITEA_XReplication;  tags[ntags++].ti_Data = (IPTR)xrep; }
+        if (have_yrep)                 { tags[ntags].ti_Tag = SPRITEA_YReplication;  tags[ntags++].ti_Data = (IPTR)yrep; }
+        if (have_height)               { tags[ntags].ti_Tag = SPRITEA_OutputHeight;  tags[ntags++].ti_Data = (IPTR)height; }
+        if (have_attached)             { tags[ntags].ti_Tag = SPRITEA_Attached;      tags[ntags++].ti_Data = (IPTR)attached; }
+        if (have_old)                  { tags[ntags].ti_Tag = SPRITEA_OldDataFormat; tags[ntags++].ti_Data = old_data; }
+        tags[ntags].ti_Tag = TAG_DONE;
+        tags[ntags].ti_Data = 0;
+    }
+
+    if (old_data)
+    {
+        ULONG nwords, i;
+        UWORD *words;
+
+        if (height > 0xFFFF)
+            return 0;
+        nwords = 2 + 2 * (height ? height : 1);
+        if (!m68k_in_mem(ctx, mbm, nwords * 2))
+            return 0;
+        words = (UWORD *)AllocVec(nwords * sizeof(UWORD), MEMF_ANY);
+        if (!words)
+            return 0;
+        for (i = 0; i < nwords; i++)
+            words[i] = m68k_read16(ctx, mbm + i * 2);
+        ret = AllocSpriteDataA((struct BitMap *)(void *)words, mtags ? tags : NULL);
+        FreeVec(words);
+    }
+    else
+    {
+        struct BitMap scratch, *bm = m68k_bitmap_in(ctx, mbm, &scratch);
+        if (!bm)
+            return 0;
+        /* Native AllocSpriteDataA() scales a plain 68k BitMap through
+           BitMapScale(), which walks all Depth planes without bounds checks. */
+        if (bm == &scratch)
+        {
+            ULONG plane_size = (ULONG)scratch.BytesPerRow * scratch.Rows;
+            if (!plane_size || !scratch.Depth)
+                return 0;
+            for (ULONG i = 0; i < scratch.Depth; i++)
+            {
+                PLANEPTR pl = scratch.Planes[i];
+                if (!pl || pl == (PLANEPTR)-1 || !m68k_in_mem(ctx, host_to_m68k(ctx, pl), plane_size))
+                    return 0;
+            }
+        }
+        ret = AllocSpriteDataA(bm, mtags ? tags : NULL);
+    }
+    return m68k_native_out(ctx, (APTR)ret);
 }
 
 /* -492: AllocRaster(D0=width, D1=height) -> D0=plane. The program writes
@@ -9677,6 +9916,164 @@ static IPTR thunk_diskfont_OpenDiskFont_m(struct M68KEmuContext *ctx, void *cpu)
     return (IPTR)mfont;
 }
 
+/* Write the name and the embedded tags of one TFontContents entry at
+   'addr'. Native keeps the tags as native TagItems that end where
+   tfc_TagCount ends, each value a big-endian long read from the font file;
+   a 68k entry has 8-byte items in the same place. All value tags up to
+   TAG_DONE are copied, skipping control tags and OT_Indirect tags.
+   Returns FALSE when the tag count does not fit in the entry: native has
+   then written its tags over the name, so the name is lost and the copy
+   gets an empty name and no tags. */
+static BOOL fontcontents_tags_out(struct M68KEmuContext *ctx, ULONG addr, const struct FontContents *entry)
+{
+    const struct TFontContents *tfc = (const struct TFontContents *)entry;
+    const UBYTE *src = (const UBYTE *)entry;
+    ULONG end = sizeof(entry->fc_FileName), name_bytes = sizeof(tfc->tfc_FileName);
+    ULONG n = tfc->tfc_TagCount, i, out_count = 0;
+    ULONG out_tags[MAXFONTPATH / 8], out_data[MAXFONTPATH / 8];
+    BOOL tags = FALSE;
+
+    if ((entry->fc_Style & FSF_TAGGED) && n > end / sizeof(struct TagItem))
+    {
+        m68k_write16(ctx, addr + 254, 0);
+        return FALSE;
+    }
+    if ((entry->fc_Style & FSF_TAGGED) && n)
+    {
+        ULONG limit = n - 1;
+
+        if (limit > (end / 8) - 1)
+            limit = (end / 8) - 1;
+        tags = TRUE;
+        name_bytes = end - n * sizeof(struct TagItem);
+        for (i = 0; i < n; i++)
+        {
+            struct TagItem item;
+            ULONG tag;
+
+            memcpy(&item, src + name_bytes + i * sizeof(item), sizeof(item));
+            if (item.ti_Tag == TAG_DONE)
+                break;
+            tag = AROS_BE2LONG((ULONG)item.ti_Tag);
+            if (tag == TAG_IGNORE || tag == TAG_MORE || tag == TAG_SKIP || (tag & OT_Indirect))
+                continue;
+            if (out_count < limit)
+            {
+                out_tags[out_count] = tag;
+                out_data[out_count] = AROS_BE2LONG((ULONG)item.ti_Data);
+                out_count++;
+            }
+        }
+    }
+
+    /* the block is cleared, so the name stays terminated */
+    if (name_bytes > 1)
+        memcpy(ctx->mem + addr, src, name_bytes - 1);
+    if (tags)
+    {
+        ULONG total_tags = out_count + 1;
+        ULONG tag_addr = addr + end - total_tags * 8;
+
+        for (i = 0; i < out_count; i++, tag_addr += 8)
+        {
+            m68k_write32(ctx, tag_addr, out_tags[i]);
+            m68k_write32(ctx, tag_addr + 4, out_data[i]);
+        }
+        /* the data of TAG_DONE lies over the count and is not written */
+        m68k_write32(ctx, tag_addr, TAG_DONE);
+        m68k_write16(ctx, addr + 254, (UWORD)total_tags);
+    }
+    else
+        m68k_write16(ctx, addr + 254, 0);
+    return TRUE;
+}
+
+/* diskfont -42: NewFontContents(A0=fontsLock, A1=fontName) -> D0=header.
+   A program reads the block and may write it to a file, so it gets a copy
+   in its own memory: a header of two words and entries of 260 bytes, the
+   same sizes as native, with the words big-endian. */
+static IPTR thunk_diskfont_NewFontContents_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    BPTR lock = m68k_bptr_in(ctx, THUNK_A(0));
+    ULONG mname = THUNK_A(1);
+    const char *name = (const char *)m68k_to_host(ctx, mname);
+    ULONG max_len, len, slot, addr;
+    struct FontContentsHeader *native;
+
+    if (!name)
+        return 0;
+    max_len = ctx->mem_size - mname;
+    if (max_len > MAXFONTNAME)
+        max_len = MAXFONTNAME;
+    for (len = 0; len < max_len && name[len] != '\0'; len++)
+        ;
+    if (len == max_len)
+        return 0;
+
+    for (slot = 0; slot < M68KEMU_MAX_FONTCONTENTS && ctx->font_contents[slot]; slot++)
+        ;
+    if (slot == M68KEMU_MAX_FONTCONTENTS)
+    {
+        m68k_log(ctx, "%s: NewFontContents: too many live copies",
+                 ctx->program_name[0] ? ctx->program_name : "68k program");
+        return 0;
+    }
+
+    native = NewFontContents(lock, (STRPTR)name);
+    if (!native)
+        return 0;
+
+    addr = M68KEmu_HeapAlloc(ctx, 4 + native->fch_NumEntries * 260, MEMF_PUBLIC | MEMF_CLEAR);
+    if (addr)
+    {
+        const struct FontContents *entry = (const struct FontContents *)(native + 1);
+        BOOL tagged = native->fch_FileID == TFCH_ID || native->fch_FileID == OFCH_ID;
+        ULONG out = addr + 4;
+        UWORD i;
+
+        m68k_write16(ctx, addr, native->fch_FileID);
+        m68k_write16(ctx, addr + 2, native->fch_NumEntries);
+        for (i = 0; i < native->fch_NumEntries; i++, entry++, out += 260)
+        {
+            UBYTE style = entry->fc_Style;
+
+            /* a tag count too large for the entry leaves the copy untagged
+               and without a name */
+            if (tagged && !fontcontents_tags_out(ctx, out, entry))
+                style &= ~FSF_TAGGED;
+            else if (!tagged)
+                memcpy(ctx->mem + out, entry->fc_FileName, sizeof(entry->fc_FileName));
+            m68k_write16(ctx, out + 256, entry->fc_YSize);
+            ctx->mem[out + 258] = style;
+            ctx->mem[out + 259] = entry->fc_Flags;
+        }
+        ctx->font_contents[slot] = addr;
+    }
+    DisposeFontContents(native);
+    return addr;
+}
+
+/* diskfont -48: DisposeFontContents(A1=header): free only a copy NewFontContents made */
+static IPTR thunk_diskfont_DisposeFontContents_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG addr = THUNK_A(1);
+
+    if (!addr)
+        return 0;
+    for (ULONG i = 0; i < M68KEMU_MAX_FONTCONTENTS; i++)
+    {
+        if (ctx->font_contents[i] == addr)
+        {
+            ctx->font_contents[i] = 0;
+            M68KEmu_HeapFree(ctx, addr, 0);
+            return 0;
+        }
+    }
+    m68k_log(ctx, "%s: DisposeFontContents(%08lx): not a bridge copy, ignored",
+             ctx->program_name[0] ? ctx->program_name : "68k program", (unsigned long)addr);
+    return 0;
+}
+
 /* ── character hooks: native code formats, the program's hook gets the
    characters. The native call collects them; a small 68k routine run after
    the thunk (tail_pc) calls the 68k hook once per character, the closing NUL
@@ -10032,10 +10429,224 @@ const struct M68KThunkEntry m68kemu_thunks_locale_manual[] = {
 };
 const ULONG m68kemu_thunks_locale_manual_count = 4;
 
+/* Write the AvailFonts() result in the 68k layout: the count word, the
+   records of 10 bytes (14 with a tag pointer), the tag lists on word
+   boundaries after the records, and the names packed backwards from 'end'.
+   Without a buffer nothing is written; if 'fit_out' and 'fit_used_out' are
+   given, record the longest prefix whose layout fits in 'limit' bytes.
+   Native copies the names into its buffer, which ends at 'native_end'; a
+   name is read only up to there and up to MAXFONTPATH - 1 characters, and
+   a name pointer outside the buffer counts as an empty name.
+   Returns the bytes the full layout takes. */
+static ULONG availfonts_out(struct M68KEmuContext *ctx, ULONG buffer,
+                            const UBYTE *native, const UBYTE *native_end,
+                            UWORD count, BOOL tagged, ULONG end, ULONG limit,
+                            UWORD *fit_out, ULONG *fit_used_out)
+{
+    const UBYTE *records = native;
+
+    ULONG stride = tagged ? 14 : 10;
+    ULONG tags = 2 + count * stride, names = 0;
+    ULONG total = 2, fit_used = 2;
+    UWORD fit = 0;
+    BOOL fits = (limit >= 2);
+
+    for (ULONG i = 0, record = 2; i < count; i++, record += stride)
+    {
+        struct TAvailFonts font = {0};
+        ULONG len, rec_tags = 0;
+
+        /* The native records start after a two byte header: copy them out */
+        if (tagged)
+        {
+            memcpy(&font, native, sizeof(font));
+            native += sizeof(font);
+        }
+        else
+        {
+            struct AvailFonts plain;
+
+            memcpy(&plain, native, sizeof(plain));
+            native += sizeof(plain);
+            font.taf_Type = plain.af_Type;
+            font.taf_Attr.tta_Name = plain.af_Attr.ta_Name;
+            font.taf_Attr.tta_YSize = plain.af_Attr.ta_YSize;
+            font.taf_Attr.tta_Style = plain.af_Attr.ta_Style;
+            font.taf_Attr.tta_Flags = plain.af_Attr.ta_Flags;
+        }
+
+        const UBYTE *fname = (const UBYTE *)font.taf_Attr.tta_Name;
+        ULONG max = 0;
+
+        if (fname && fname >= records && fname < native_end)
+            max = (ULONG)(native_end - fname) < MAXFONTPATH - 1 ?
+                  (ULONG)(native_end - fname) : MAXFONTPATH - 1;
+        for (len = 0; len < max && fname[len] != '\0'; len++)
+            ;
+        names += len + 1;
+        if (buffer)
+        {
+            end -= len + 1;
+            if (len)
+                memcpy(ctx->mem + buffer + end, fname, len);
+            ctx->mem[buffer + end + len] = '\0';
+            m68k_write16(ctx, buffer + record, font.taf_Type);
+            m68k_write32(ctx, buffer + record + 2, buffer + end);
+            m68k_write16(ctx, buffer + record + 6, font.taf_Attr.tta_YSize);
+            ctx->mem[buffer + record + 8] = font.taf_Attr.tta_Style;
+            ctx->mem[buffer + record + 9] = font.taf_Attr.tta_Flags;
+            if (tagged)
+                m68k_write32(ctx, buffer + record + 10, font.taf_Attr.tta_Tags ? buffer + tags : 0);
+        }
+
+        if (font.taf_Attr.tta_Tags)
+        {
+            /* Native copies the tag list right below the name. Only the
+               tag whose data is a plain number is passed on. */
+            const UBYTE *items = (const UBYTE *)font.taf_Attr.tta_Tags;
+            ULONG n = (items >= records && fname && fname > items && fname < native_end)
+                ? (ULONG)((fname - items) / sizeof(struct TagItem))
+                : 0;
+
+            for (ULONG j = 0; j < n; j++)
+            {
+                struct TagItem item;
+
+                memcpy(&item, items + j * sizeof(item), sizeof(item));
+                if (item.ti_Tag == TAG_DONE)
+                    break;
+                if (item.ti_Tag != TA_DeviceDPI)
+                    continue;
+                if (buffer)
+                {
+                    m68k_write32(ctx, buffer + tags, TA_DeviceDPI);
+                    m68k_write32(ctx, buffer + tags + 4, item.ti_Data);
+                }
+                tags += 8;
+                rec_tags += 8;
+            }
+            if (buffer)
+            {
+                m68k_write32(ctx, buffer + tags, TAG_DONE);
+                m68k_write32(ctx, buffer + tags + 4, 0);
+            }
+            tags += 8;
+            rec_tags += 8;
+        }
+
+        total += stride + rec_tags + len + 1;
+        if (fits && total <= limit)
+        {
+            fit = (UWORD)(i + 1);
+            fit_used = total;
+        }
+        else
+            fits = FALSE;
+    }
+    if (fit_out)
+        *fit_out = fit;
+    if (fit_used_out)
+        *fit_used_out = fit_used;
+    return tags + names;
+}
+
+/* diskfont -36: AvailFonts(A0=buffer, D0=bufBytes, D1=flags) -> D0=shortage.
+   The native call fills a buffer of its own with native records, which are
+   then written to the program's buffer in the 68k layout. When the buffer is
+   too small for all fonts, the longest prefix that fits is written (count 0
+   when not even the first font fits, untouched when shorter than 2 bytes)
+   and the bytes still missing are returned. On a bridge-side failure, a
+   usable buffer gets count 0 and 0 is returned so retry loops do not spin. */
+static IPTR thunk_diskfont_AvailFonts_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG buffer = THUNK_A(0);
+    LONG bytes = (LONG)THUNK_D(0), flags = (LONG)THUNK_D(1);
+    BOOL tagged = (flags & AFF_TAGGED) != 0;
+    BOOL usable = (buffer != 0 && bytes >= 2);
+    LONG size;
+    struct AvailFontsHeader *native = NULL;
+    ULONG used, fit_used = 2;
+    UWORD fit = 0;
+
+    if (bytes < 0 || (bytes > 0 && (!m68k_in_mem(ctx, buffer, (ULONG)bytes) ||
+                                    (ctx->low_guard && buffer < 0x400))))
+        return 0;
+
+    /* Start with an estimate so typical font lists complete in one scan. */
+    size = 4096;
+    if (bytes > 0)
+    {
+        ULONG est = (ULONG)bytes <= (16UL << 20) / 3 ? (ULONG)bytes * 3 : (16UL << 20);
+        if (est > (ULONG)size)
+            size = (LONG)est;
+    }
+
+    /* Ask native how much is missing and grow until the list fits */
+    for (int tries = 0; tries < 8; tries++)
+    {
+        /* With AFF_TAGGED native counts a record without tags at the plain
+           size and writes the tagged one. The extra room keeps those
+           records inside the allocation, and records that reached the
+           names and tags count as bytes missing. */
+        ULONG pad = tagged ? ((ULONG)size / sizeof(struct AvailFonts)) *
+            (sizeof(struct TAvailFonts) - sizeof(struct AvailFonts)) : 0;
+        LONG shortage;
+
+        if (size < 0 || (ULONG)size > (16UL << 20) || pad > (16UL << 20))
+            goto fail;
+        if (!(native = AllocVec((ULONG)size + pad, MEMF_ANY)))
+            goto fail;
+        shortage = AvailFonts((STRPTR)native, size, flags);
+        if (!shortage && tagged && native->afh_NumEntries)
+        {
+            struct TAvailFonts last;
+            const UBYTE *rows_end = (const UBYTE *)(native + 1) +
+                native->afh_NumEntries * sizeof(last);
+            const UBYTE *low;
+
+            /* The last record's tags, or its name, are the lowest */
+            memcpy(&last, rows_end - sizeof(last), sizeof(last));
+            low = last.taf_Attr.tta_Tags ? (const UBYTE *)last.taf_Attr.tta_Tags
+                                         : (const UBYTE *)last.taf_Attr.tta_Name;
+            if (low && low < rows_end)
+                shortage = (LONG)(rows_end - low);
+        }
+        if (!shortage)
+            break;
+        FreeVec(native);
+        native = NULL;
+        if (shortage < 0 || size > (LONG)(16UL << 20) - shortage)
+            goto fail;
+        size += shortage;
+    }
+    if (!native)
+        goto fail;
+
+    used = availfonts_out(ctx, 0, (const UBYTE *)(native + 1), (const UBYTE *)native + size,
+                          native->afh_NumEntries, tagged, 0, (ULONG)bytes, &fit, &fit_used);
+    if (usable)
+    {
+        m68k_write16(ctx, buffer, fit);
+        if (fit)
+            availfonts_out(ctx, buffer, (const UBYTE *)(native + 1), (const UBYTE *)native + size,
+                           fit, tagged, fit_used, 0, NULL, NULL);
+    }
+    FreeVec(native);
+    return used > (ULONG)bytes ? used - (ULONG)bytes : 0;
+
+fail:
+    if (usable)
+        m68k_write16(ctx, buffer, 0);
+    return 0;
+}
+
 const struct M68KThunkEntry m68kemu_thunks_diskfont_manual[] = {
     { 30, thunk_diskfont_OpenDiskFont_m },
+    { 36, thunk_diskfont_AvailFonts_m },
+    { 42, thunk_diskfont_NewFontContents_m },
+    { 48, thunk_diskfont_DisposeFontContents_m },
 };
-const ULONG m68kemu_thunks_diskfont_manual_count = 1;
+const ULONG m68kemu_thunks_diskfont_manual_count = 4;
 
 /* keymap -42: MapRawKey(A0=event, A1=buffer, D1=length, A2=keyMap) */
 static IPTR thunk_keymap_MapRawKey_m(struct M68KEmuContext *ctx, void *cpu)
@@ -10092,6 +10703,51 @@ static IPTR thunk_graphics_GetVPModeID_checked(struct M68KEmuContext *ctx, void 
         return (IPTR)0xFFFFFFFFUL;      /* INVALID_ID */
     }
     return (IPTR)GetVPModeID(vp);
+}
+
+/* -942: ChangeVPBitMap(A0=vp, A1=bm, A2=db). Native ChangeVPBitMap() stores
+   bm in vp->RasInfo->BitMap past the call and replies through db's native
+   messages, so only a native ViewPort (a handle, or the type-6 shadow that
+   open_screen() registers at ms + M68K_SCR_VIEWPORT), a native HIDD BitMap
+   (including a screen's sc_BitMap) and a native DBufInfo handle may reach it.
+   Structures in program memory, shadows of other types, non-HIDD planar BitMaps
+   and NULL make no native call. Handles are untyped, so a handle of the wrong
+   type cannot be told apart here. */
+static IPTR thunk_gfx_ChangeVPBitMap_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    ULONG mvp = THUNK_A(0), mbm = THUNK_A(1), mdb = THUNK_A(2);
+    struct ViewPort *vp = NULL;
+    struct BitMap *bm;
+    struct DBufInfo *db = NULL;
+
+    if (!mvp || !mdb)
+        return 0;
+    if (mvp >= M68KEMU_HANDLE_BASE)
+    {
+        if (((mvp - M68KEMU_HANDLE_BASE) & 3) == 0 &&
+            (mvp - M68KEMU_HANDLE_BASE) / 4 < ctx->num_handles && ctx->handles)
+            vp = (struct ViewPort *)ctx->handles[(mvp - M68KEMU_HANDLE_BASE) / 4];
+    }
+    else
+    {
+        for (UWORD i = 0; i < ctx->num_shadows; i++)
+        {
+            if (ctx->shadow_map[i].m68k_addr == mvp && ctx->shadow_map[i].type == 6)
+            {
+                vp = (struct ViewPort *)ctx->shadow_map[i].native_ptr;
+                break;
+            }
+        }
+    }
+    if (mdb >= M68KEMU_HANDLE_BASE &&
+        ((mdb - M68KEMU_HANDLE_BASE) & 3) == 0 &&
+        (mdb - M68KEMU_HANDLE_BASE) / 4 < ctx->num_handles && ctx->handles)
+        db = (struct DBufInfo *)ctx->handles[(mdb - M68KEMU_HANDLE_BASE) / 4];
+    bm = m68k_bitmap_in(ctx, mbm, NULL);
+    if (!vp || !bm || bm->pad != HIDD_BM_PAD_MAGIC || !db)
+        return 0;
+    ChangeVPBitMap(vp, bm, db);
+    return 0;
 }
 
 /* Area fills: the program's AreaInfo and TmpRas are m68k structures it
@@ -10448,6 +11104,29 @@ static IPTR thunk_gfx_BitMapScale_m(struct M68KEmuContext *ctx, void *cpu)
     return 0;
 }
 
+/* -1206: UpdateBitMap(A0=bitmap, D0=x, D1=y, D2=width, D3=height).
+   Native UpdateBitMap() requires a HIDD BitMap (bm->pad == HIDD_BM_PAD_MAGIC).
+   Resolve shadowed, handle and screen BitMaps; refresh mirrored screen planes
+   when given the screen's planar BitMap; ignore non-HIDD planar BitMaps. */
+static IPTR thunk_gfx_UpdateBitMap_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    UWORD x = (UWORD)THUNK_D(0), y = (UWORD)THUNK_D(1);
+    UWORD w = (UWORD)THUNK_D(2), h = (UWORD)THUNK_D(3);
+    struct BitMap scratch, *bm = m68k_bitmap_in(ctx, THUNK_A(0), &scratch);
+
+    if (!bm)
+        return 0;
+    if (bm == &scratch)
+    {
+        if (ctx->plane_base && scratch.Planes[0] == ctx->mem + ctx->plane_base)
+            planar_refresh(ctx, x, y, w, h);
+        return 0;
+    }
+    if (bm->pad == HIDD_BM_PAD_MAGIC)
+        UpdateBitMap(bm, x, y, w, h);
+    return 0;
+}
+
 /* graphics -270: WaitTOF(); the wait of a program that polls instead of reading a port */
 static IPTR thunk_gfx_WaitTOF_m(struct M68KEmuContext *ctx, void *cpu)
 {
@@ -10789,6 +11468,7 @@ const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
     { 264, thunk_gfx_AreaEnd_m },
     { 330, thunk_gfx_Flood_m },
     { 792, thunk_graphics_GetVPModeID_checked },
+    { 942, thunk_gfx_ChangeVPBitMap_m },
     { 726, thunk_graphics_FindDisplayInfo_h },
     { 756, thunk_graphics_GetDisplayInfoData_m },
     { 72,  thunk_gfx_OpenFont },
@@ -10805,6 +11485,7 @@ const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
     { 954, thunk_gfx_ObtainPen_m },
     { 576, thunk_gfx_FreeColorMap_m },
     { 960, thunk_gfx_GetBitMapAttr_m },
+    { 1206, thunk_gfx_UpdateBitMap_m },
     { 336, thunk_gfx_PolyDraw_m },
     { 510, thunk_gfx_OrRectRegion_m },
     { 504, thunk_gfx_AndRectRegion_m },
@@ -10820,6 +11501,7 @@ const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
     { 36,  thunk_gfx_BltTemplate_m },
     { 918, thunk_gfx_AllocBitMap_m },
     { 924, thunk_gfx_FreeBitMap_m },
+    { 1020, thunk_gfx_AllocSpriteDataA_m },
     { 882, thunk_gfx_LoadRGB32 },
     { 240, thunk_gfx_Move },
     { 60,  thunk_gfx_Text },
@@ -11065,6 +11747,69 @@ const struct M68KThunkEntry m68kemu_thunks_cybergraphics_manual[] = {
     { 0, NULL }
 };
 const ULONG m68kemu_thunks_cybergraphics_manual_count = sizeof(m68kemu_thunks_cybergraphics_manual) / sizeof(m68kemu_thunks_cybergraphics_manual[0]);
+
+/* A screen shown from the program's own BitMap: the words of its planes
+   that changed since the last call, whoever wrote them (the CPU, or native
+   graphics drawing straight into program memory), go to the native screen
+   in runs. Unchanged words are left alone, so what Intuition drew on the
+   screen stays. A row whose planes all match the copy costs one compare per
+   plane: 320x200 in 8 planes is 64000 bytes. */
+void m68k_screen_bitmap_flush(struct M68KEmuContext *ctx)
+{
+    struct Screen *scr = (struct Screen *)ctx->cbm_screen;
+    ULONG wpr, y, w, p;
+    UBYTE *copy, *pens;
+
+    if (!scr || !ctx->cbm_copy)
+        return;
+    wpr = (ctx->cbm_width + 15) / 16;
+    copy = ctx->mem + ctx->cbm_copy;
+    pens = copy + ctx->cbm_depth * ctx->cbm_height * wpr * 2;
+    for (y = 0; y < ctx->cbm_height && y < (ULONG)scr->Height; y++)
+    {
+        for (p = 0; p < ctx->cbm_depth; p++)
+            if (memcmp(ctx->mem + ctx->cbm_planes[p] + y * ctx->cbm_bpr,
+                       copy + (p * ctx->cbm_height + y) * wpr * 2, wpr * 2))
+                break;
+        if (p == ctx->cbm_depth)
+            continue;
+        for (w = 0; w < wpr; w++)
+        {
+            ULONG first = w;
+            for (; w < wpr; w++)
+            {
+                BOOL changed = FALSE;
+                for (p = 0; p < ctx->cbm_depth; p++)
+                {
+                    UBYTE *s = ctx->mem + ctx->cbm_planes[p] + y * ctx->cbm_bpr + 2 * w;
+                    UBYTE *c = copy + (p * ctx->cbm_height + y) * wpr * 2 + 2 * w;
+                    if (s[0] != c[0] || s[1] != c[1])
+                    {
+                        c[0] = s[0]; c[1] = s[1];
+                        changed = TRUE;
+                    }
+                }
+                if (!changed)
+                    break;
+            }
+            ULONG x = first * 16;
+            ULONG n = (w - first) * 16;
+            if (x + n > ctx->cbm_width) n = ctx->cbm_width - x;
+            if (x + n > (ULONG)scr->Width) n = x < (ULONG)scr->Width ? (ULONG)scr->Width - x : 0;
+            if (!n)
+                continue;
+            for (ULONG i = 0; i < n; i++)
+            {
+                UBYTE pen = 0;
+                for (p = 0; p < ctx->cbm_depth; p++)
+                    if (copy[(p * ctx->cbm_height + y) * wpr * 2 + ((x + i) >> 3)] & (0x80 >> ((x + i) & 7)))
+                        pen |= (UBYTE)(1 << p);
+                pens[i] = pen;
+            }
+            WriteChunkyPixels(&scr->RastPort, x, y, x + n - 1, y, pens, n);
+        }
+    }
+}
 
 /* A write into the program's bitplanes: recompose the touched pixels from
    all planes and put them on the native screen. nbytes is 1 or 2. */

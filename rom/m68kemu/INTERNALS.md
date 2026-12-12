@@ -366,7 +366,12 @@ slice is in `m68kemu_moira.cpp`. Without the variable none of it runs.
 
 ### A-Line Dispatch (willExecute, LINEA)
 
-1. Restore the LINEA vector to `RTE_ADDR` (a Supervisor() call may have moved it)
+1. The LINEA slot is `vectorSlot(10)`, where the core reads it. When dispatch is
+   done it is borrowed for `RTE_ADDR`, or `SV_TRAMP_ADDR` after `Supervisor()`:
+   the value there is saved and put back as soon as the core has jumped through
+   the vector (`didJumpToVector()`). Nothing is written when the slot already
+   holds that address. A slot on the stubs at 0x100–0x1BF is not borrowed, and
+   a slot inside the supervisor stack is not supported
 2. If PC0 is `M68KEMU_FAULT_STUB`: log "unhandled exception N at PC", dump
    registers and the last instructions when tracing, stop the program
 3. Scan `ctx->libs[]` for the jump table containing PC; LVO = `lib->m68k_addr - pc`
@@ -389,7 +394,8 @@ slice is in `m68kemu_moira.cpp`. Without the variable none of it runs.
 
 ### Other Exceptions (willExecute, non-LINEA)
 
-The vector is read through VBR (programs may install their own table).
+The vector is read where the core reads it, `vectorSlot()`: VBR with bit 0
+clear, base 0 on a 68000 (programs may install their own table).
 
 - **ILLEGAL on MOVEC** (`0x4E7A`/`0x4E7B`) with no program handler: the
   instruction is skipped and the destination register reads 0, as an MMU that is
@@ -400,6 +406,11 @@ The vector is read through VBR (programs may install their own table).
 - Any other exception with vector 0 is pointed at `M68KEMU_FAULT_STUB`, so the
   next instruction fetch reports it as unhandled
 
+These stub writes (`pokeVectorSlot()`) are the emulator's own: they reach a
+program's table below 0x400 while `ctx->low_guard` is set. They never touch 0–7
+or the stubs at 0x100–0x1BF; such a write is dropped and reported by
+`m68k_low_write_trap()`.
+
 ### Supervisor() Support
 
 `thunk_exec_Supervisor` stores the user function address in `ts->sv_redirect`.
@@ -408,7 +419,7 @@ After the thunk returns, `willExecute` calls `dispatchSupervisor(ret_addr)`:
 1. Pushes a 68020-format frame (vector offset 0, return PC, SR = the caller's
    current SR) onto the stack; the program already runs in supervisor mode from
    reset, so an RTE into user mode would hand it the user stack pointer
-2. Redirects the LINEA vector to `SV_TRAMP_ADDR`
+2. Has the LINEA slot borrowed for `SV_TRAMP_ADDR` instead of `RTE_ADDR`
 3. Sets PC0/PC to the user function, so Moira's own frame lands on the
    trampoline, which skips it (`ADDQ.L #8,SP`) and does `JMP (A5)`
 4. The user function (typically `MOVE.W SR,D0; RTE`) returns through the
@@ -760,7 +771,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `m68kemu_thunks_gadtools_manual` | gadtools.library | 15 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_utility_manual` | utility.library | 20 | `m68kemu_thunks.c`, `m68kemu_tags.c` |
 | `m68kemu_thunks_locale_manual` | locale.library | 4 | `m68kemu_thunks.c` |
-| `m68kemu_thunks_diskfont_manual` | diskfont.library | 1 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_diskfont_manual` | diskfont.library | 4 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_iffparse_manual` | iffparse.library | 38 | `m68kemu_thunks.c` |
 | `m68kemu_icon_manual` | icon.library | 15 | `m68kemu_icon.c` |
 | `m68kemu_cx_manual` | commodities.library | 2 | `m68kemu_math.c` |
@@ -864,7 +875,27 @@ The library tables together hold 443 entries.
   `SendPkt`, `ReplyPkt` and `FreeDosObject` (for types other than
   `DOS_FIB` and `DOS_EXALLCONTROL`) hand native DOS only native objects (a
   handle or a 68k copy); an object, packet or port in the program's memory
-  has the 68k layout, so the call is refused with a line in the log
+  has the 68k layout, so the call is refused with a line in the log. The
+  one exception is `SendPkt` of a packet that lives in the program's
+  memory and is not a copy of a native one (`m68k_sendpkt_program()`): it
+  is checked, prepared as native `SendPkt` prepares it, and goes on as
+  `PutMsg` of its message would. A packet for the port of an `Open()`
+  FileHandle is served on the caller before `SendPkt` returns
+  (`ACTION_READ`, `ACTION_WRITE`, `ACTION_SEEK` and
+  `ACTION_SET_FILE_SIZE`; any other action is answered with
+  `ERROR_ACTION_NOT_KNOWN`). One for a port that lives only in the
+  program's memory, a native port from the program's own `CreateMsgPort`
+  or a port of its own with a device twin is queued there. A packet for
+  any other native port (a handler's, a process's `pr_MsgPort`), and a
+  native packet with a port in the program's memory, are refused with a
+  line in the log. `SendPkt` also refuses a process's `pr_MsgPort` as the
+  reply port, because `WaitPkt` there would take the carrier. A file
+  packet sent with `PutMsg` may name the program's own `pr_MsgPort` as
+  its reply port, as before; the program collects the reply with
+  `WaitPort` and `GetMsg` before that process calls DOS again, because
+  `WaitPkt` there returns the carrier's name instead of the packet. For
+  both calls a native reply port that would signal a task outside the
+  program is refused; one that signals no task is accepted.
 
 **intuition.library** (`m68kemu_thunks.c`, `m68kemu_boopsi.c`)
 
@@ -874,7 +905,23 @@ The library tables together hold 443 entries.
   depth (`open_screen()`), gets a 346-byte Screen shadow with registered ViewPort
   and RastPort, an 8-plane `sc_BitMap` with real planes in containment (writes
   are mirrored onto the native screen by `m68k_planar_touch()`), and is noted in
-  `IntuitionBase->ActiveScreen/FirstScreen` and `GfxBase->ActiView`. A window
+  `IntuitionBase->ActiveScreen/FirstScreen` and `GfxBase->ActiView`. When the
+  program supplies a classic planar BitMap in program memory (`SA_BitMap` or
+  `CUSTOMBITMAP` with `ns_CustomBitMap`), the bridge uses the opened native
+  screen's size for each omitted or non-positive axis. The BitMap must have
+  depth 1-8 and cover the resulting rectangle, with both axes at most 16384.
+  An interleaved plane must fit the word-rounded width within its own row,
+  and successive rows are read at the full stride. If the BitMap qualifies,
+  `sc_Flags` includes `CUSTOMBITMAP`, `sc_BitMap` carries its header and plane
+  pointers, and `GetBitMapAttr()` answers from that header. Otherwise the bridge
+  uses fresh planes. `m68k_screen_bitmap_flush()` compares the planes against
+  a last-shown copy at open and at the shared wait hook
+  (`m68k_window_flags_in()`), pushing only changed word runs. The native screen
+  keeps its own bitmap, so the bridge paints from the top left of the
+  program's BitMap, within both the requested rectangle and the native
+  screen. The copy can use a BitMap that native Intuition would reject for
+  that display. A `CloseScreen()` that native accepts drops the copy and leaves
+  the program's planes intact. A window
   gets a 148-byte shadow (`M68K_SIZEOF_WINDOW_SHADOW`) with RPort, WLayer,
   UserPort and WScreen; with `classic_borders` (default, `M68KEMU_CLASSICBORDERS=0`
   turns it off) a window sized from the outside grows by what the decoration
@@ -942,12 +989,27 @@ a gadget.
   screen's `sc_BitMap`, or planes in the program's memory, for which a native
   planar BitMap is built; `BltBitMap`, `BltBitMapRastPort`,
   `BltMaskBitMapRastPort`, `ClipBlit`, `BltTemplate`, `AllocBitMap`, `InitBitMap`,
-  `InitRastPort`, `GetBitMapAttr`. `FreeBitMap` frees only the guest BitMap
-  that `AllocBitMap` returned, with its registry entry and its guest
-  structure; any other argument is not passed to the native call
+  `InitRastPort`, `GetBitMapAttr`, `UpdateBitMap`, `ChangeVPBitMap`.
+  `FreeBitMap` frees only the guest BitMap that `AllocBitMap` returned, with
+  its registry entry and its guest structure; any other argument is not passed
+  to the native call. `UpdateBitMap` forwards only HIDD BitMaps
+  (`HIDD_BM_PAD_MAGIC`), refreshes mirrored screen planes via
+  `planar_refresh()`, and ignores non-HIDD planar BitMaps and NULL.
+  `ChangeVPBitMap` forwards only a native ViewPort (handle or type-6 ViewPort
+  shadow), a native HIDD BitMap (including a screen's `sc_BitMap`), and a
+  native DBufInfo handle, ignoring structures in program memory, shadows of
+  other types, non-HIDD planar BitMaps, and NULL (handles are untyped, so a
+  handle of the wrong type cannot be told apart)
 - Text and fonts: `Text`, `TextLength`, `TextExtent`, `TextFit`, `SetFont`,
-  `OpenFont`, `AskFont` (and diskfont `OpenDiskFont`); `TextAttr` is read from
-  the program's memory, `TextExtent` written back
+  `OpenFont`, `AskFont` (and diskfont `OpenDiskFont`, `AvailFonts`,
+  `NewFontContents`, `DisposeFontContents`); `TextAttr` is read from the
+  program's memory, `TextExtent` written back, `AvailFonts` fills a native
+  scratch buffer and translates records, names, and `TA_DeviceDPI` tags into
+  the 68k layout (writing the longest prefix that fits on shortage, or count 0
+  on bridge failure), and `NewFontContents` validates `fontName` within
+  `MAXFONTNAME`, copies the header, entries, and non-indirect embedded tags into
+  program memory (disposing the native copy immediately), and records each copy so
+  `DisposeFontContents` frees only bridge-owned copies
 - Area fill: `InitArea`, `InitTmpRas`, `AreaMove`, `AreaDraw`, `AreaEllipse`,
   `AreaEnd`, `Flood` with native `AreaInfo`/`TmpRas` twins; `PolyDraw`
 - Regions: `AndRectRegion`, `OrRectRegion`, `XorRectRegion`, `ClearRectRegion`
