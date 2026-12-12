@@ -284,9 +284,9 @@ LONG econ_handler(struct ExecBase *SysBase)
         case ACTION_COPY_DIR:
             /* DupLock(): a new lock on the same file. SystemTagList()
              * duplicates the caller's current directory first thing, and
-             * when ECON: is the boot volume that's a lock of ours (Mirage
-             * 2000 port, 2026-12-12: the boot shell could not start without
-             * this). A NULL lock duplicates to NULL. */
+             * when ECON: is the boot volume that directory is one of our
+             * locks: without this the boot shell can't start. A NULL lock
+             * duplicates to NULL. */
             if (dp->dp_Arg1) {
                 struct FileLock *old = BADDR(dp->dp_Arg1);
                 struct FileLock *fl = AllocMem(sizeof(*fl), MEMF_PUBLIC | MEMF_CLEAR);
