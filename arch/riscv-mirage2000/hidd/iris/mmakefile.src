@@ -1,0 +1,18 @@
+include $(SRCDIR)/config/aros.cfg
+
+# Iris, the Mirage 2000's display chip: its graphics driver (irisgfx.hidd),
+# built into the Kickstart image (arch/riscv-mirage2000/mmakefile.src).
+
+#MM kernel-hidd-irisgfx : kernel-hidd-gfx-includes
+
+FILES := \
+    irisgfx_init \
+    irisgfx_hiddclass \
+    irisgfx_bitmapclass
+
+USER_LDFLAGS := -static
+USER_CPPFLAGS := -D__OOP_NOATTRBASES__
+
+%build_module mmake=kernel-hidd-irisgfx \
+  modname=irisgfx modtype=hidd \
+  files=$(FILES)

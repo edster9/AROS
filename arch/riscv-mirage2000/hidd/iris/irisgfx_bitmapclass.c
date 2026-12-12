@@ -1,0 +1,269 @@
+/*
+    Copyright (c) 2026, The AROS Development Team. All rights reserved.
+
+    Desc: Iris, the Mirage 2000's display chip: the screen bitmap class.
+
+    A screen's bitmap is an ordinary chunky bitmap whose pixels are in chip
+    RAM, where Iris reads them: showing a screen, or dragging it, only
+    reprograms Iris (where the picture starts, where it goes on the display);
+    nothing is copied.
+*/
+
+#define DEBUG 0
+#include <aros/debug.h>
+
+#include <proto/exec.h>
+#include <proto/oop.h>
+#include <proto/utility.h>
+#include <exec/memory.h>
+#include <hidd/gfx.h>
+#include <oop/oop.h>
+#include <string.h>
+
+#include "irisgfx_intern.h"
+
+#include LC_LIBDEFS_FILE
+
+#define IS_BM_ATTR(attr, idx) (((idx) = (attr) - HiddBitMapAttrBase) < num_Hidd_BitMap_Attrs)
+
+/* ---------------------------------------------------------------- */
+/* The hardware                                                      */
+/* ---------------------------------------------------------------- */
+
+/* Nothing on show: a screen of no size, so all of the picture is the (black)
+   border. (Switched off, Iris would pass its test pattern through.) */
+void IrisBlank(void)
+{
+    iris_write(IRIS_SIZE, 0);
+    iris_write(IRIS_BORDER, 0x000000);
+    iris_write(IRIS_CONTROL, IRIS_ENABLE | IRIS_DEPTH_8);
+}
+
+/* Program Iris to show this bitmap at its offset on the display. */
+void IrisShowBitMap(struct IrisGfx_staticdata *xsd, struct IrisGfxBitMapData *data)
+{
+    LONG srcx = 0, srcy = 0, posx = data->xoffset, posy = data->yoffset;
+    LONG w, h;
+    ULONG first, i;
+
+    /* A screen dragged up or left starts further into its bitmap; one dragged
+       down or right starts further into the display (Iris's POS). */
+    if (posx < 0) { srcx = -posx; posx = 0; }
+    if (posy < 0) { srcy = -posy; posy = 0; }
+    /* Iris starts a line on a 4-byte boundary */
+    srcx &= ~(LONG)(4 / data->bytesperpix - 1);
+
+    w = data->width - srcx;
+    h = data->height - srcy;
+    if (w > data->dispwidth - posx)  w = data->dispwidth - posx;
+    if (h > data->dispheight - posy) h = data->dispheight - posy;
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+
+    first = (ULONG)(data->chip - (UBYTE *)IRIS_CHIPRAM_BASE)
+          + srcy * data->bytesperrow + srcx * data->bytesperpix;
+
+    D(bug("[IrisGfx] show %ldx%ld from +0x%lx (stride %lu) at %ld,%ld, x%u/x%u\n",
+          w, h, first, data->bytesperrow, posx, posy, data->scalex, data->scaley));
+
+    if (data->haspalette)
+        for (i = 0; i < 256; i++)
+            iris_write(IRIS_PALETTE(i), data->palette[i]);
+
+    iris_write(IRIS_BASE, first);
+    iris_write(IRIS_STRIDE, data->bytesperrow);
+    iris_write(IRIS_SIZE, (ULONG)h << 16 | (ULONG)w);
+    iris_write(IRIS_POS, (ULONG)(posy * data->scaley) << 16 | (ULONG)(posx * data->scalex));
+    iris_write(IRIS_SCALE, (ULONG)data->scaley << 16 | data->scalex);
+    iris_write(IRIS_BORDER, 0x000000);
+    iris_write(IRIS_CONTROL, IRIS_ENABLE | (data->bytesperpix == 2 ? IRIS_DEPTH_16 : IRIS_DEPTH_8));
+
+    /* The pointer takes the screen's scale: as big as its pixels */
+    xsd->scalex = data->scalex;
+    xsd->scaley = data->scaley;
+    IrisPlaceCursor(xsd);
+}
+
+/* ---------------------------------------------------------------- */
+/* Chip RAM                                                          */
+/* ---------------------------------------------------------------- */
+
+static APTR ChipAlloc(struct IrisGfx_staticdata *xsd, ULONG size)
+{
+    APTR mem;
+
+    ObtainSemaphore(&xsd->chiplock);
+    mem = Allocate(&xsd->chipmem, size);
+    ReleaseSemaphore(&xsd->chiplock);
+    return mem;
+}
+
+static void ChipFree(struct IrisGfx_staticdata *xsd, APTR mem, ULONG size)
+{
+    ObtainSemaphore(&xsd->chiplock);
+    Deallocate(&xsd->chipmem, mem, size);
+    ReleaseSemaphore(&xsd->chiplock);
+}
+
+/* ---------------------------------------------------------------- */
+/* The class                                                         */
+/* ---------------------------------------------------------------- */
+
+OOP_Object *IrisGfxBM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New *msg)
+{
+    o = (OOP_Object *)OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+    if (o)
+    {
+        struct IrisGfxBitMapData *data = OOP_INST_DATA(cl, o);
+        OOP_Object *display = NULL, *pf = NULL, *sync = NULL, *spf = NULL, *dmenum = NULL;
+        HIDDT_ModeID modeid = vHidd_ModeID_Invalid;
+        IPTR width = 0, height = 0, bpr = 0, bpp = 0, hdisp = 0, vdisp = 0, model = 0;
+        struct TagItem buftags[] =
+        {
+            { aHidd_ChunkyBM_Buffer, 0 },
+            { TAG_DONE,              0 }
+        };
+
+        OOP_GetAttr(o, aHidd_BitMap_Display, (IPTR *)&display);
+        OOP_GetAttr(o, aHidd_BitMap_PixFmt, (IPTR *)&pf);
+        OOP_GetAttr(o, aHidd_BitMap_ModeID, &modeid);
+        OOP_GetAttr(o, aHidd_BitMap_Width, &width);
+        OOP_GetAttr(o, aHidd_BitMap_Height, &height);
+        OOP_GetAttr(o, aHidd_BitMap_BytesPerRow, &bpr);
+        if (display)
+            OOP_GetAttr(display, aHidd_Display_DMEnumerator, (IPTR *)&dmenum);
+        if (pf)
+        {
+            OOP_GetAttr(pf, aHidd_PixFmt_BytesPerPixel, &bpp);
+            OOP_GetAttr(pf, aHidd_PixFmt_ColorModel, &model);
+        }
+        if (!dmenum || !HIDD_DMEnum_GetMode(dmenum, modeid, &sync, &spf) || !sync ||
+            (bpp != 1 && bpp != 2) || (bpr & 3))
+        {
+            D(bug("[IrisGfx] bitmap: no usable mode (modeid 0x%lx, %lu bytes a pixel)\n", modeid, bpp));
+            goto fail;
+        }
+        OOP_GetAttr(sync, aHidd_Sync_HDisp, &hdisp);
+        OOP_GetAttr(sync, aHidd_Sync_VDisp, &vdisp);
+        if (!hdisp || !vdisp)
+            goto fail;
+
+        data->width       = width;
+        data->height      = height;
+        data->bytesperrow = bpr;
+        data->bytesperpix = bpp;
+        data->dispwidth   = hdisp;
+        data->dispheight  = vdisp;
+        data->scalex      = IRIS_WIDTH / hdisp;
+        data->scaley      = IRIS_HEIGHT / vdisp;
+        data->haspalette  = (model == vHidd_ColorModel_Palette);
+
+        /* The pixels go to chip RAM, where Iris can see them. (The base class
+           frees the buffer it made in fast RAM when given ours.) */
+        data->chipsize = bpr * height;
+        data->chip = ChipAlloc(XSD(cl), data->chipsize);
+        if (!data->chip)
+        {
+            bug("[IrisGfx] a %ldx%ld screen (mode 0x%lx, %ux%u) needs %lu bytes of chip RAM: not enough free\n",
+                width, height, modeid, data->dispwidth, data->dispheight, data->chipsize);
+            goto fail;
+        }
+        memset(data->chip, 0, data->chipsize);
+        buftags[0].ti_Data = (IPTR)data->chip;
+        OOP_SetAttrs(o, buftags);
+
+        D(bug("[IrisGfx] bitmap %p: %ldx%ld, %lu bytes a row, %lu a pixel, chip RAM %p, mode %ux%u\n",
+              o, width, height, bpr, bpp, data->chip, data->dispwidth, data->dispheight));
+        return o;
+
+fail:
+        {
+            OOP_MethodID dispose_mid = XSD(cl)->mid_Dispose;
+
+            OOP_CoerceMethod(cl, o, (OOP_Msg)&dispose_mid);
+        }
+        return NULL;
+    }
+    return o;
+}
+
+VOID IrisGfxBM__Root__Dispose(OOP_Class *cl, OOP_Object *o, OOP_Msg msg)
+{
+    struct IrisGfxBitMapData *data = OOP_INST_DATA(cl, o);
+    struct IrisGfx_staticdata *xsd = XSD(cl);
+    APTR chip = data->chip;
+    ULONG chipsize = data->chipsize;
+
+    if (xsd->visible == o)
+    {
+        xsd->visible = NULL;
+        IrisBlank();
+    }
+
+    /* The base class doesn't own our buffer, so it leaves it alone; the
+       object (and data) are gone after this */
+    OOP_DoSuperMethod(cl, o, msg);
+
+    if (chip)
+        ChipFree(xsd, chip, chipsize);
+}
+
+VOID IrisGfxBM__Root__Get(OOP_Class *cl, OOP_Object *o, struct pRoot_Get *msg)
+{
+    struct IrisGfxBitMapData *data = OOP_INST_DATA(cl, o);
+    ULONG idx;
+
+    if (IS_BM_ATTR(msg->attrID, idx))
+    {
+        switch (idx)
+        {
+        case aoHidd_BitMap_Visible:
+            *msg->storage = data->disp;
+            return;
+        }
+    }
+    OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+}
+
+VOID IrisGfxBM__Root__Set(OOP_Class *cl, OOP_Object *o, struct pRoot_Set *msg)
+{
+    struct IrisGfxBitMapData *data = OOP_INST_DATA(cl, o);
+    IPTR xoffset = data->xoffset, yoffset = data->yoffset;
+
+    OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+
+    /* Dragging a screen: the base class checks the new position */
+    OOP_GetAttr(o, aHidd_BitMap_LeftEdge, &xoffset);
+    OOP_GetAttr(o, aHidd_BitMap_TopEdge, &yoffset);
+    if ((LONG)xoffset != data->xoffset || (LONG)yoffset != data->yoffset)
+    {
+        data->xoffset = (LONG)xoffset;
+        data->yoffset = (LONG)yoffset;
+        if (data->disp)
+            IrisShowBitMap(XSD(cl), data);
+    }
+}
+
+BOOL IrisGfxBM__Hidd_BitMap__SetColors(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_SetColors *msg)
+{
+    struct IrisGfxBitMapData *data = OOP_INST_DATA(cl, o);
+    ULONG i, c;
+
+    if (!OOP_DoSuperMethod(cl, o, (OOP_Msg)msg))
+        return FALSE;
+    if (!data->haspalette)
+        return TRUE;
+    if (msg->firstColor + msg->numColors > 256)
+        return FALSE;
+
+    for (i = msg->firstColor, c = 0; c < msg->numColors; i++, c++)
+    {
+        data->palette[i] = (ULONG)(msg->colors[c].red   >> 8) << 16
+                         | (ULONG)(msg->colors[c].green >> 8) << 8
+                         | (ULONG)(msg->colors[c].blue  >> 8);
+        if (data->disp)
+            iris_write(IRIS_PALETTE(i), data->palette[i]);
+    }
+    return TRUE;
+}
+
