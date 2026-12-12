@@ -22,19 +22,13 @@
 #include <stdarg.h>
 
 #include "kernel_riscv.h"
+#include "kernel_mmode.h"
 
 #undef KernelBase
 struct KernelBase;
 
 #define __STR(x) #x
 #define STR(x) __STR(x)
-
-/*
- * Machine-mode timer bits: asm/cpu.h names only the bits shared code
- * uses (FS sits at the same bits in mstatus as in sstatus).
- */
-#define MIE_MTIE            0x00000080UL    /* mie: machine timer enable  */
-#define MIP_MTIP            0x00000080UL    /* mip: machine timer pending */
 
 /*
  * The Mirage 2000's memory map (the AE350's, from Gowin's RiscV_AE350_SOC
@@ -50,6 +44,10 @@ struct KernelBase;
 #define M2K_PLMT_MTIMECMP   (M2K_PLMT_BASE + 0x8)   /* hart 0                  */
 #define M2K_TIMEBASE_HZ     10000000UL      /* mtime_clk: 10 MHz                */
 #define M2K_UART_BASE       0xEF010000UL    /* the Mirage 2000's UART          */
+
+/* The machine-mode files' contract (riscv-native/mmode, kernel_mmode.h) */
+#define MMODE_TIMEBASE_HZ   M2K_TIMEBASE_HZ
+#define MMODE_MTIMECMP      M2K_PLMT_MTIMECMP
 
 /* The boot source the boot ROM passed (1 the flash, 2 the SD card) */
 extern unsigned long __boot_source;
@@ -88,36 +86,10 @@ static inline uint64_t krnReadTime(void)
 }
 UQUAD krnReadTimeHook(void);
 
-/* Polled console on the Mirage 2000's UART (kernel_console.c) */
-void krnUartPutC(char c);
-int  krnUartGetC(void);
-void krnUartPutStr(const char *s);
-void krnUartPutHex(uint32_t val);
-void krnUartPutHex64(uint64_t val);
-void krnUartPutHex8(unsigned char val);
-void krnUartPutDec(uint32_t val);
+/* The console (kernel_mmode.h's krnUart*) is the Mirage 2000's UART (kernel_console.c) */
 
 /* Trap entry (riscv-native's traps.S) */
 extern void __trap_entry(void);
-struct ExceptionContext;
-
-/* Timer tick (kernel_timer.c), from the PLMT */
-extern volatile uint32_t __timer_ticks;
-extern uint32_t __timebase_freq;
-void krnTimerInit(uint32_t timebase_hz, uint32_t tick_hz);
-void krnTimerTick(struct ExceptionContext *ctx);
-
-/* Command line words (kernel_startup.c) */
-int krnArgMatch(const char *args, const char *word);
-
-/* Self-tests (kernel_tests.c); the verdict bits are the QEMU exit code */
-#define FAIL_SCHED      1
-#define FAIL_FPU        2
-#define FAIL_PREEMPT    4
-#define FAIL_EXEC       8
-#define FAIL_DISABLE    16
-#define FAIL_CACHE      32
-int krnRunTests(const char *cmdline, unsigned int *fail);
 
 /* One hart: the logical CPU number is always 0 */
 static inline int GetCPUNumber(void)

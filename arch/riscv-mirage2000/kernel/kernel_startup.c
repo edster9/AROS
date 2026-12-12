@@ -16,8 +16,8 @@
     command line (kernel_tests.c) then run and end the QEMU run through
     sifive_test with the verdict; otherwise the boot halts.
 
-    Adapted from arch/riscv64-sbi/kernel/kernel_startup.c (krnArgMatch,
-    the exec handover): no EFI, framebuffer, MMU, PLIC, ACPI, boot
+    Adapted from arch/riscv64-sbi/kernel/kernel_startup.c (the exec
+    handover): no EFI, framebuffer, MMU, PLIC, ACPI, boot
     package or warm restart.
 */
 
@@ -46,6 +46,12 @@ void krnCreateMemHeader(CONST_STRPTR name, BYTE pri, APTR start, IPTR size,
                         ULONG flags);
 
 unsigned long __boot_hartid;
+
+/* riscv-native's RVI_ReadTime hook: the A25 has no time CSR, so the PLMT */
+UQUAD krnReadTimeHook(void)
+{
+    return krnPLMTReadTime();
+}
 unsigned long __boot_source;
 
 /* kernel.resource publishes the boot tags through KrnGetBootInfo() */
@@ -153,31 +159,6 @@ static uint32_t krnFDTSize(const void *fdt)
     if (!fdt || be32(fdt) != 0xd00dfeed)
         return 0;
     return be32((const uint8_t *)fdt + 4);
-}
-
-/*
- * Is word present in the command line? Matched on whole words so that
- * "testsched" does not also fire on "notestsched".
- */
-int krnArgMatch(const char *args, const char *word)
-{
-    const char *s;
-
-    for (s = args; *s; s++)
-    {
-        const char *a = s, *w = word;
-
-        if (s != args && s[-1] != ' ')
-            continue;
-        while (*w && *a == *w)
-        {
-            a++;
-            w++;
-        }
-        if (!*w && (!*a || *a == ' '))
-            return 1;
-    }
-    return 0;
 }
 
 /* ---------------------------------------------------------------- */
@@ -319,41 +300,8 @@ void __attribute__((noreturn)) kernel_cstart(unsigned long hartid, void *fdt,
         InitCode(RTF_COLDSTART, 0);
 
         /* Nothing (like dos.library) takes over the machine, so
-           InitCode returns. Smoke test through the LVO table. */
-        {
-            struct Task *me = FindTask(NULL);
-            struct Library *ub;
-            APTR mem;
-
-            krnUartPutStr("exec:      ThisTask = ");
-            krnUartPutStr((me && me->tc_Node.ln_Name) ? me->tc_Node.ln_Name
-                                                      : "(unnamed)");
-            krnUartPutStr("\n");
-
-            mem = AllocMem(64 << 10, MEMF_ANY | MEMF_CLEAR);
-            krnUartPutStr("exec:      AllocMem(64K) = ");
-            krnUartPutHex((IPTR)mem);
-            krnUartPutStr("\n");
-            if (mem)
-                FreeMem(mem, 64 << 10);
-
-            krnUartPutStr("exec:      AvailMem(MEMF_ANY) = ");
-            krnUartPutDec(AvailMem(MEMF_ANY) >> 10);
-            krnUartPutStr(" KiB free\n");
-
-            ub = OpenLibrary("utility.library", 0);
-            krnUartPutStr("exec:      OpenLibrary(utility) = ");
-            krnUartPutHex((IPTR)ub);
-            if (ub)
-            {
-                krnUartPutStr(" v");
-                krnUartPutDec(ub->lib_Version);
-                CloseLibrary(ub);
-            }
-            krnUartPutStr("\n");
-            if (!me || !mem || !ub)
-                fail |= FAIL_EXEC;
-        }
+           InitCode returns. (With DOS in the image it never does.) */
+        krnExecSmokeTest(&fail);
 
         /* Self-tests named on the command line (kernel_tests.c): the
            QEMU run then ends through sifive_test with the verdict */
