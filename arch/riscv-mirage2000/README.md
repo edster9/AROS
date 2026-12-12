@@ -18,19 +18,38 @@ It is `riscv-virt` (QEMU's virt machine) adapted to the Mirage 2000 board. The R
 | started by | QEMU (`-bios none`) | the Mirage 2000's boot ROM, as a Kickstart image (a 32-byte header with the Amiga's checksum, loaded to 0x0780_0000) |
 | time | the CLINT, `rdtime` | the AE350's machine timer (PLMT, 0xE600_0000, 10 MHz), through `RVI_ReadTime`: the A25 has no `time` CSR |
 | console | a 16550 at 0x1000_0000 | the Mirage 2000's UART at 0xEF01_0000 |
-| memory | 128 MB at 0x8000_0000 | fast RAM from 0x1000 up to the Kickstart image (a 128 MB machine) |
+| memory | 128 MB at 0x8000_0000 | fast RAM from 0x1000 up to the Kickstart image (a 128 MB machine); its lowest 8 MB answer MEMF_CHIP |
+| display | none | Iris, the Mirage 2000's display chip: `irisgfx.hidd` (`hidd/iris`) |
 
-Two images are built:
+Three images are built, each with its own kernel command line (a `--defsym` picks one of the strings in
+`kernel/kernel_startup.c`):
 
+- `core.elf` (`make kernel-mirage2000-riscv`): the Kickstart. The kernel with DOS, `timer.device`, the shell and
+  its ROM commands, and the display (graphics, layers, intuition, keymap, the console, input, gameport and
+  keyboard devices, `con-handler`, the HIDD classes and `irisgfx.hidd`), linked into one image, Amiga-ROM style.
+  With no disk, DOS opens its boot console in a window on Iris's 960 x 540 screen, with the shell's prompt.
+- `core-shell.elf` (the same target): the same image with `econsole` on its command line: with no disk, DOS
+  boots from `ECON:` (the emergency console, on the UART) to the shell.
 - `core-tests.elf` (`make kernel-mirage2000-riscv-tests`): the kernel alone; it runs the kernel self-tests
   (scheduler, FPU across task switches, `Disable()`, cache clearing, pre-emption) and reports on the UART.
-- `core.elf` (`make kernel-mirage2000-riscv`): the kernel with DOS, `timer.device`, the shell and its ROM
-  commands and the rest of what DOS needs, linked into one image, Amiga-ROM style. With no disk, DOS boots from
-  `ECON:` (the emergency console, on the UART) to the shell.
 
 The linker script keeps each module's code and constants together, as on an Amiga ROM: exec's romtag scan jumps
 from each module to the end it names, and a module whose second romtag sits in its constants (dosboot) would
-otherwise make the scan skip the modules linked after it.
+otherwise make the scan skip the modules linked after it. And as for the Amiga ROM, each module's own symbols are
+made local before the link (input.device and the input HIDD class share the name `Input`), except exec's, the
+kernel's and expansion's.
+
+## The display driver: irisgfx.hidd
+
+Iris sends 1920 x 1080 and scales the screen up by whole numbers, so the driver offers the sizes that fill it:
+1920 x 1080, 960 x 540 (the default: the desktop), 640 x 360, 480 x 270, 384 x 216 and 320 x 180, each with
+8-bit pixels (a palette of 256) and 16-bit ones (RGB 5:6:5, `RGB16_LE`). A screen's bitmap is allocated in chip
+RAM (0xE800_0000, where Iris reads), and showing or dragging a screen only reprograms Iris: nothing is copied.
+The mouse pointer is Iris's hardware cursor (a "3 plus 1" sprite, up to 32 x 32, scaled like the screen).
+
+Chip RAM is 512 KB of block RAM for now (the 960 x 540 8-bit screen takes 518,400 bytes of it) and the driver
+keeps it for screens; exec's MEMF_CHIP requests are answered from the lowest 8 MB of fast RAM until the
+Mirage 2000's SDRAM becomes chip RAM.
 
 ## Building
 
@@ -45,8 +64,9 @@ the whole machine) with `make test-aros`.
 
 ## Status (December 2026)
 
-The kernel self-tests pass, and DOS boots to a shell on the serial port. Next: a display driver for Iris, the
-Mirage 2000's display chip (8-bit palette and 16-bit modes, a hardware cursor), input, and an SD card driver.
+The kernel self-tests pass; DOS boots to a shell on the serial port (`core-shell`) or, with the display driver
+for Iris, to its boot console in a window on the screen (`core`). Next: input (keyboard and mouse) and an SD
+card driver.
 
 Changes outside this directory: a `mirage2000` case in `configure.in` and `configure`, and `ACTION_COPY_DIR` in
 `arch/all-native/econsole` (needed to boot to the shell from `ECON:`; useful to any port that does).

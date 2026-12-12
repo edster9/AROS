@@ -39,6 +39,8 @@ struct KernelBase;
 #define M2K_RAM_SIZE        (128UL << 20)   /* the machine has 128 MB          */
 #define M2K_KICK_BASE       0x07800000UL    /* the boot ROM loads the image here:
                                                the top 8 MB of fast RAM        */
+#define M2K_CHIPMEM_STANDIN (8UL << 20)     /* MEMF_CHIP, for now: the lowest 8 MB
+                                               of fast RAM (kernel_startup.c)   */
 #define M2K_PLMT_BASE       0xE6000000UL    /* the AE350's machine timer       */
 #define M2K_PLMT_MTIME      (M2K_PLMT_BASE + 0x0)
 #define M2K_PLMT_MTIMECMP   (M2K_PLMT_BASE + 0x8)   /* hart 0                  */

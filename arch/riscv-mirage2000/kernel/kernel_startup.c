@@ -68,9 +68,20 @@ extern char __kernel_end[];
  * log (DINITCODE, DINITRESIDENT) prints only with sysdebug= in
  * KRN_CmdLine (rom/exec/prepareexecbase.c).
  */
-/* econsole: with no boot device, DOS boots to a shell on ECON: (our UART);
-   the tests run only in an image without DOS (InitCode returns there) */
-static const char defaultCmdLine[] = "econsole testsched testfpu testdisable testcache testpreempt";
+/*
+ * Each Kickstart image links in its own command line (m2kCmdLine: a --defsym
+ * in ../mmakefile.src picks one of these):
+ *   tests:   the kernel self-tests (they run only in an image without DOS:
+ *            InitCode returns there)
+ *   shell:   econsole: with no boot device, DOS boots to a shell on ECON:
+ *            (our UART)
+ *   display: none: with no boot device, AROS shows its "no boot media"
+ *            screen, on Iris
+ */
+const char m2kCmdLineTests[]   = "testsched testfpu testdisable testcache testpreempt";
+const char m2kCmdLineShell[]   = "econsole";
+const char m2kCmdLineDisplay[] = "";
+extern const char m2kCmdLine[];
 
 #define BOOTTAG_MAX 12
 static struct TagItem BootTags[BOOTTAG_MAX];
@@ -214,7 +225,7 @@ void __attribute__((noreturn)) kernel_cstart(unsigned long hartid, void *fdt,
 
     cmdline = krnFDTBootArgs(fdt);
     if (!cmdline)
-        cmdline = defaultCmdLine;
+        cmdline = m2kCmdLine;
 
     krnUartPutStr("\nAROS/riscv mirage2000-riscv (the Mirage 2000: A25, M-mode, no MMU)\n");
     krnUartPutStr("booted:    from ");
@@ -251,7 +262,7 @@ void __attribute__((noreturn)) kernel_cstart(unsigned long hartid, void *fdt,
      * init chain.
      */
     {
-        struct MemHeader *mh;
+        struct MemHeader *mh, *chipmh;
         UWORD *ranges[3];
         /* Fast RAM below the Kickstart image (the first 4 KB kept out of the
            pool, so a NULL pointer can never be an allocation) */
@@ -261,6 +272,27 @@ void __attribute__((noreturn)) kernel_cstart(unsigned long hartid, void *fdt,
 
         if (krnFDTSize(fdt) && dtb >= memlow && dtb < memhigh)
             memhigh = dtb & ~(IPTR)4095;
+
+        /*
+         * MEMF_CHIP must be answerable, or every caller asking for it gets
+         * NULL with nothing to say why: graphics.library's AllocRaster()
+         * among them, so Text() draws nothing. On the Mirage 2000 chip RAM
+         * is the memory the custom chips can see (0xE800_0000), but today
+         * that is 512 KB of block RAM and Iris's driver (irisgfx.hidd) keeps
+         * it for screens. Until the SDRAM becomes chip RAM, the lowest 8 MB
+         * of fast RAM answer MEMF_CHIP requests (as on riscv64-sbi), at a
+         * lower priority so ordinary allocations use the rest first.
+         */
+        chipmh = (struct MemHeader *)memlow;
+        krnCreateMemHeader("Chip Memory", -6, (APTR)memlow, M2K_CHIPMEM_STANDIN,
+                           MEMF_CHIP | MEMF_PUBLIC | MEMF_KICK | MEMF_LOCAL |
+                           MEMF_24BITDMA | MEMF_31BIT);
+        {
+            struct MemHeader *tmh = krnConvertMemHeaderToTLSF(chipmh);
+            if (tmh)
+                chipmh = tmh;
+        }
+        memlow += M2K_CHIPMEM_STANDIN;
 
         mh = (struct MemHeader *)memlow;
         krnCreateMemHeader("System Memory", 0, (APTR)memlow, memhigh - memlow,
@@ -287,6 +319,8 @@ void __attribute__((noreturn)) kernel_cstart(unsigned long hartid, void *fdt,
             krnUartPutStr("[boot] FAIL: krnPrepareExecBase failed\n");
             krnBoardExit(FAIL_EXEC);
         }
+
+        Enqueue(&SysBase->MemList, &chipmh->mh_Node);
 
         /* The tick is exec's VBLANK: timer.device counts it */
         SysBase->VBlankFrequency = 100;

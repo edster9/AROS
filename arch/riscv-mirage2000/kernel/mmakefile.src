@@ -51,6 +51,35 @@ DOS_KOBJS := $(BSP_KOBJS) \
     $(addprefix $(KOBJSDIR)/, $(addsuffix _device.o, $(DOS_DEVS))) \
     $(addprefix $(KOBJSDIR)/, $(addsuffix _handler.o, $(DOS_HANDLERS)))
 
+# The display: graphics.library and what a screen and its windows need
+# (layers, intuition, the console and input devices, the keyboard and mouse
+# classes), and irisgfx.hidd, the driver for Iris (hidd/iris).
+GFX_LIBS     := graphics layers intuition keymap
+GFX_DEVS     := console input gameport keyboard
+GFX_HANDLERS := con
+GFX_HIDDS    := hiddclass inputclass gfx keyboard mouse irisgfx
+GFX_KOBJS := $(DOS_KOBJS) \
+    $(addprefix $(KOBJSDIR)/, $(addsuffix _library.o, $(GFX_LIBS))) \
+    $(addprefix $(KOBJSDIR)/, $(addsuffix _device.o, $(GFX_DEVS))) \
+    $(addprefix $(KOBJSDIR)/, $(addsuffix _handler.o, $(GFX_HANDLERS))) \
+    $(addprefix $(KOBJSDIR)/, $(addsuffix _hidd.o, $(GFX_HIDDS)))
+
+# Every module's own symbols are made local before the image is linked, as for
+# the Amiga ROM (arch/m68k-amiga/boot): modules may share a name (input.device
+# and the input HIDD class are both "Input"). Not exec's, the kernel's or
+# expansion's: the kernel's start-up code calls them by name.
+GFX_KOS := $(GFX_KOBJS:.o=.ko)
+
+%/exec_library.ko: %/exec_library.o
+		$(Q)$(CP) $< $@
+%/kernel_resource.ko: %/kernel_resource.o
+		$(Q)$(CP) $< $@
+%/expansion_library.ko: %/expansion_library.o
+		$(Q)$(CP) $< $@
+%.ko: %.o
+		$(Q)$(NM_PLAIN) --defined-only $< | cut -d' ' -f3 >$@.sym
+		$(Q)$(OBJCOPY) --localize-symbols $@.sym $< $@
+
 #MM kernel-mirage2000-riscv-tests: kernel-kernel-kobj kernel-exec-kobj kernel-task-kobj kernel-utility-kobj
 #MM
 kernel-mirage2000-riscv-tests: $(OSGENDIR)/boot/core-tests.elf
@@ -60,9 +89,13 @@ kernel-mirage2000-riscv-tests: $(OSGENDIR)/boot/core-tests.elf
 #MM     kernel-aros-kobj kernel-bootloader-kobj kernel-debug-kobj kernel-dos-kobj kernel-dosboot-kobj \
 #MM     kernel-econsole-kobj kernel-expansion-kobj kernel-filesystem-kobj kernel-fs-ram-kobj \
 #MM     kernel-lddemon-kobj kernel-misc-kobj kernel-oop-kobj kernel-processor-kobj kernel-shell-kobj \
-#MM     kernel-shellcommands-kobj kernel-timer-kobj
+#MM     kernel-shellcommands-kobj kernel-timer-kobj \
+#MM     kernel-graphics-kobj kernel-layers-kobj kernel-intuition-kobj kernel-keymap-kobj \
+#MM     kernel-console-kobj kernel-input-kobj kernel-gameport-kobj kernel-keyboard-kobj \
+#MM     kernel-fs-con-kobj kernel-hidd-kobj kernel-hidd-input-kobj kernel-hidd-gfx-kobj \
+#MM     kernel-hidd-kbd-kobj kernel-hidd-mouse-kobj kernel-hidd-irisgfx-kobj
 #MM
-kernel-mirage2000-riscv: $(OSGENDIR)/boot/core.elf
+kernel-mirage2000-riscv: $(OSGENDIR)/boot/core.elf $(OSGENDIR)/boot/core-shell.elf
 		$(Q)$(NOP)
 
 #MM- kernel-mirage2000-riscv-quick: kernel-kernel-kobj-quick kernel-exec-kobj-quick kernel-task-kobj-quick kernel-utility-kobj-quick kernel-mirage2000-riscv
@@ -76,12 +109,21 @@ endif
 $(OSGENDIR)/boot/core-tests.elf: $(BSP_KOBJS) $(SRCDIR)/$(CURDIR)/ldscript.lds
 		@$(ECHO) "Creating   $@"
 		%mkdirs_q $(OSGENDIR)/boot
-		@$(KERNEL_LD) -Map $(OSGENDIR)/boot/core-tests.map -T $(SRCDIR)/$(CURDIR)/ldscript.lds -o $@ $(filter %.o,$^) $(ELFCORELIBS)
+		@$(KERNEL_LD) --defsym=m2kCmdLine=m2kCmdLineTests -Map $(OSGENDIR)/boot/core-tests.map -T $(SRCDIR)/$(CURDIR)/ldscript.lds -o $@ $(filter %.o %.ko,$^) $(ELFCORELIBS)
 
-$(OSGENDIR)/boot/core.elf: $(DOS_KOBJS) $(SRCDIR)/$(CURDIR)/ldscript.lds
+# core.elf: the Kickstart, display and all (no command line: with no boot
+# device, AROS's "no boot media" screen on Iris); core-shell.elf: the same with
+# the shell on the serial port (econsole). Each image picks its command line
+# (kernel_startup.c).
+$(OSGENDIR)/boot/core.elf: $(GFX_KOS) $(SRCDIR)/$(CURDIR)/ldscript.lds
 		@$(ECHO) "Creating   $@"
 		%mkdirs_q $(OSGENDIR)/boot
-		@$(KERNEL_LD) -Map $(OSGENDIR)/boot/core.map -T $(SRCDIR)/$(CURDIR)/ldscript.lds -o $@ $(filter %.o,$^) $(ELFCORELIBS)
+		@$(KERNEL_LD) --defsym=m2kCmdLine=m2kCmdLineDisplay -Map $(OSGENDIR)/boot/core.map -T $(SRCDIR)/$(CURDIR)/ldscript.lds -o $@ $(filter %.o %.ko,$^) $(ELFCORELIBS)
+
+$(OSGENDIR)/boot/core-shell.elf: $(GFX_KOS) $(SRCDIR)/$(CURDIR)/ldscript.lds
+		@$(ECHO) "Creating   $@"
+		%mkdirs_q $(OSGENDIR)/boot
+		@$(KERNEL_LD) --defsym=m2kCmdLine=m2kCmdLineShell -Map $(OSGENDIR)/boot/core-shell.map -T $(SRCDIR)/$(CURDIR)/ldscript.lds -o $@ $(filter %.o %.ko,$^) $(ELFCORELIBS)
 
 #MM kernel-kernel-mirage2000-riscv : includes
 
