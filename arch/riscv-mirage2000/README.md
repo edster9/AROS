@@ -21,6 +21,7 @@ It is `riscv-virt` (QEMU's virt machine) adapted to the Mirage 2000 board. The R
 | memory | 128 MB at 0x8000_0000 | fast RAM from 0x1000 up to the Kickstart image (a 128 MB machine); its lowest 8 MB answer MEMF_CHIP |
 | display | none | Iris, the Mirage 2000's display chip: `irisgfx.hidd` (`hidd/iris`) |
 | storage | none | the SD card, through its SPI port: `sdspi.device` (`devs/sdspi`); partition.library and fat-handler in the image |
+| input | none | the keyboard and the mouse on Ida, the Mirage 2000's I/O chip: `idakbd.hidd`, `idamouse.hidd` (`hidd/idakbd`, `hidd/idamouse`) |
 
 Three images are built, each with its own kernel command line (a `--defsym` picks one of the strings in
 `kernel/kernel_startup.c`):
@@ -57,6 +58,14 @@ DOS as a node without a handler, and dosboot's partition scan mounts its partiti
 fat-handler). A card with `AROS.boot` (containing `riscv`) is bootable: the Mirage 2000 project builds one with
 AROS's commands and libraries (`make aros` there).
 
+## The keyboard and the mouse: idakbd.hidd, idamouse.hidd
+
+Ida (0xEF05_0000) takes key events (USB codes, pressed or released) into a queue of 16 and counts the mouse's
+moves in two 16-bit counters (the Amiga's JOY0DAT idea). Both drivers are adapted from the Amiga's
+(`arch/m68k-amiga/hidd/keyboard`, `mouse`) and read Ida 100 times a second from exec's VBLANK interrupt (the
+kernel's tick raises `INTB_VERTB`). USB codes become Amiga raw keys through the table of Poseidon's boot keyboard
+class; Caps Lock toggles, as an Amiga's locks.
+
 ## Iris's chip RAM
 
 Chip RAM is 512 KB of block RAM for now (the 960 x 540 8-bit screen takes 518,400 bytes of it) and the driver
@@ -78,8 +87,8 @@ the whole machine) with `make test-aros`.
 
 The kernel self-tests pass; DOS boots to a shell on the serial port (`core-shell`) or, with the display driver
 for Iris, to its boot console in a window on the screen (`core`). With an SD card in the slot, AROS boots from it
-(`sdspi.device`), loads its commands and libraries from it and runs its Startup-Sequence. Next: input (keyboard
-and mouse).
+(`sdspi.device`), loads its commands and libraries from it and runs its Startup-Sequence; you type into its
+window on Ida's keyboard and move the pointer with Ida's mouse. Next: the Workbench.
 
 Changes outside this directory: a `mirage2000` case in `configure.in` and `configure`, and `ACTION_COPY_DIR` in
 `arch/all-native/econsole` (needed to boot to the shell from `ECON:`; useful to any port that does).

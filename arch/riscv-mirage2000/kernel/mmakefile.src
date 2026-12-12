@@ -61,6 +61,8 @@ GFX_HIDDS    := hiddclass inputclass gfx keyboard mouse irisgfx
 # Storage: sdspi.device (the SD card, through its SPI port: devs/sdspi),
 # partition.library (dosboot's scan finds the card's partitions) and fat-handler
 # (a card formatted on a PC).
+# Input: the keyboard and the mouse on Ida, the I/O chip (hidd/idakbd, hidd/idamouse).
+GFX_HIDDS    += idakbd idamouse
 GFX_LIBS     += partition
 GFX_DEVS     += sdspi
 GFX_HANDLERS += fat
@@ -100,7 +102,8 @@ kernel-mirage2000-riscv-tests: $(OSGENDIR)/boot/core-tests.elf
 #MM     kernel-console-kobj kernel-input-kobj kernel-gameport-kobj kernel-keyboard-kobj \
 #MM     kernel-fs-con-kobj kernel-hidd-kobj kernel-hidd-input-kobj kernel-hidd-gfx-kobj \
 #MM     kernel-hidd-kbd-kobj kernel-hidd-mouse-kobj kernel-hidd-irisgfx-kobj \
-#MM     kernel-sdspi-kobj kernel-partition-kobj kernel-fs-fat-kobj
+#MM     kernel-sdspi-kobj kernel-partition-kobj kernel-fs-fat-kobj \
+#MM     kernel-hidd-idakbd-kobj kernel-hidd-idamouse-kobj
 #MM
 kernel-mirage2000-riscv: $(OSGENDIR)/boot/core.elf $(OSGENDIR)/boot/core-shell.elf
 		$(Q)$(NOP)

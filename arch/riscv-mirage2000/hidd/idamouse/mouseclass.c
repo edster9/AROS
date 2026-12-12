@@ -1,0 +1,175 @@
+/*
+    Copyright (C) 1995-2026, The AROS Development Team. All rights reserved.
+    Adapted for the Mirage 2000 (riscv-mirage2000, from arch/m68k-amiga/hidd/mouse), 2026-12-12.
+
+    Desc: The mouse on Ida, the Mirage 2000's I/O chip. 100 times a second (the
+          VBLANK interrupt: the kernel's tick) it reads Ida's two counters and
+          its buttons, as the Amiga's driver reads JOY0DAT: the difference since
+          the last look is the move, so none is lost however late the look.
+*/
+
+#define DEBUG 0
+#include <aros/debug.h>
+
+#include <proto/exec.h>
+#include <proto/utility.h>
+#include <proto/oop.h>
+#include <oop/oop.h>
+
+#include <exec/alerts.h>
+#include <exec/memory.h>
+#include <hidd/hidd.h>
+#include <hidd/input.h>
+#include <hidd/mouse.h>
+#include <hardware/intbits.h>
+#include <devices/inputevent.h>
+
+#include <aros/symbolsets.h>
+
+#include "mouse.h"
+
+static AROS_INTH1(mouse_vblank, struct mouse_data *, mousedata)
+{
+    AROS_INTFUNC_INIT
+
+    struct pHidd_Mouse_Event *e = &mousedata->event;
+    UWORD x = ida_read(IDA_MOUSEX), y = ida_read(IDA_MOUSEY);
+    UWORD buttons = ida_read(IDA_BUTTONS) & 7;
+
+    e->x = (WORD)(x - mousedata->lastx);
+    e->y = (WORD)(y - mousedata->lasty);
+    mousedata->lastx = x;
+    mousedata->lasty = y;
+    if (e->x || e->y)
+    {
+        e->button = vHidd_Mouse_NoButton;
+        e->type = vHidd_Mouse_Motion;
+        mousedata->mouse_callback(mousedata->callbackdata, e);
+    }
+
+    if (buttons != mousedata->buttons)
+    {
+        int i;
+
+        e->x = e->y = 0;
+        for (i = 0; i < 3; i++)
+        {
+            if ((buttons & (1 << i)) != (mousedata->buttons & (1 << i)))
+            {
+                e->button = vHidd_Mouse_Button1 + i;
+                e->type = (buttons & (1 << i)) ? vHidd_Mouse_Press : vHidd_Mouse_Release;
+                mousedata->mouse_callback(mousedata->callbackdata, e);
+            }
+        }
+        mousedata->buttons = buttons;
+    }
+
+    return 0;
+
+    AROS_INTFUNC_EXIT
+}
+
+/***** Mouse::New()  ***************************************/
+OOP_Object *IdaMouse__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New *msg)
+{
+    struct TagItem mouse_tags[] =
+    {
+        {aHidd_Name        , (IPTR)"IdaMouse"                                },
+        {aHidd_HardwareName, (IPTR)"Ida, the Mirage 2000's I/O chip: a mouse"},
+        {TAG_MORE          , (IPTR)msg->attrList                             }
+    };
+    struct pRoot_New new_msg =
+    {
+        .mID = msg->mID,
+        .attrList = mouse_tags
+    };
+    BOOL has_mouse_hidd = FALSE;
+    struct Library *UtilityBase = TaggedOpenLibrary(TAGGEDOPEN_UTILITY);
+
+    if (!UtilityBase)
+        return NULL;
+
+    ObtainSemaphoreShared(&MSD(cl)->sema);
+    if (MSD(cl)->mousehidd)
+        has_mouse_hidd = TRUE;
+    ReleaseSemaphore(&MSD(cl)->sema);
+
+    if (has_mouse_hidd)     /* one mouse */
+    {
+        CloseLibrary(UtilityBase);
+        return NULL;
+    }
+
+    o = (OOP_Object *)OOP_DoSuperMethod(cl, o, &new_msg.mID);
+    if (o)
+    {
+        struct mouse_data *data = OOP_INST_DATA(cl, o);
+        struct TagItem *tag, *tstate = msg->attrList;
+        struct Interrupt *inter = &MSD(cl)->mouseint;
+
+        while ((tag = NextTagItem(&tstate)))
+        {
+            ULONG idx;
+
+            if (IS_HIDDINPUT_ATTR(tag->ti_Tag, idx) && idx == aoHidd_Input_IrqHandler)
+                data->mouse_callback = (APTR)tag->ti_Data;
+        }
+        OOP_GetAttr(o, aHidd_Input_IrqHandlerData, (IPTR *)&data->callbackdata);
+
+        /* Start from where Ida's counters are now */
+        data->lastx = ida_read(IDA_MOUSEX);
+        data->lasty = ida_read(IDA_MOUSEY);
+        data->buttons = ida_read(IDA_BUTTONS) & 7;
+
+        inter->is_Code         = (APTR)mouse_vblank;
+        inter->is_Data         = data;
+        inter->is_Node.ln_Name = "Ida mouse VBlank server";
+        inter->is_Node.ln_Pri  = 10;
+        inter->is_Node.ln_Type = NT_INTERRUPT;
+        AddIntServer(INTB_VERTB, inter);
+
+        ObtainSemaphore(&MSD(cl)->sema);
+        MSD(cl)->mousehidd = o;
+        ReleaseSemaphore(&MSD(cl)->sema);
+    }
+
+    CloseLibrary(UtilityBase);
+    return o;
+}
+
+VOID IdaMouse__Root__Dispose(OOP_Class *cl, OOP_Object *o, OOP_Msg msg)
+{
+    ObtainSemaphore(&MSD(cl)->sema);
+    if (MSD(cl)->mousehidd == o)
+    {
+        RemIntServer(INTB_VERTB, &MSD(cl)->mouseint);
+        MSD(cl)->mousehidd = NULL;
+    }
+    ReleaseSemaphore(&MSD(cl)->sema);
+
+    OOP_DoSuperMethod(cl, o, msg);
+}
+
+/***** Mouse::Get()  ***************************************/
+VOID IdaMouse__Root__Get(OOP_Class *cl, OOP_Object *o, struct pRoot_Get *msg)
+{
+    ULONG idx;
+
+    if (IS_HIDDMOUSE_ATTR(msg->attrID, idx))
+    {
+        switch (idx)
+        {
+        case aoHidd_Mouse_State:
+            return;
+
+        case aoHidd_Mouse_RelativeCoords:
+            *msg->storage = TRUE;
+            return;
+
+        case aoHidd_Mouse_Extended:
+            *msg->storage = FALSE;
+            return;
+        }
+    }
+    OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+}

@@ -1,0 +1,16 @@
+include $(SRCDIR)/config/aros.cfg
+
+# The keyboard on Ida, the Mirage 2000's I/O chip (from arch/m68k-amiga/hidd/keyboard),
+# built into the Kickstart image (arch/riscv-mirage2000/kernel/mmakefile.src).
+
+#MM kernel-hidd-idakbd : includes
+
+USER_CPPFLAGS += \
+    -D__UTILITY_NOLIBBASE__ \
+    -D__OOP_NOLIBBASE__ \
+    -D__OOP_NOMETHODBASES__ \
+    -D__OOP_NOATTRBASES__
+
+%build_module mmake=kernel-hidd-idakbd \
+    modname=idakbd modtype=hidd \
+    files="kbd_init kbdclass" uselibs="hiddstubs"
