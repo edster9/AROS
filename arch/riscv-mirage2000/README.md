@@ -64,7 +64,9 @@ Ida (0xEF05_0000) takes key events (USB codes, pressed or released) into a queue
 moves in two 16-bit counters (the Amiga's JOY0DAT idea). Both drivers are adapted from the Amiga's
 (`arch/m68k-amiga/hidd/keyboard`, `mouse`) and read Ida 100 times a second from exec's VBLANK interrupt (the
 kernel's tick raises `INTB_VERTB`). USB codes become Amiga raw keys through the table of Poseidon's boot keyboard
-class; Caps Lock toggles, as an Amiga's locks.
+class; Caps Lock toggles, as an Amiga's locks. Ida also takes a tablet's absolute place on the picture (USB
+tablets and touchscreens are absolute): the mouse driver sends it as an absolute event (extended events without
+`vHidd_Mouse_Relative`), divided by Iris's current scale, so the pointer goes exactly there.
 
 ## Iris's chip RAM
 

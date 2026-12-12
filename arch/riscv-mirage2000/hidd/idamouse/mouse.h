@@ -25,6 +25,13 @@
 #define IDA_MOUSEX      0x10
 #define IDA_MOUSEY      0x14
 #define IDA_BUTTONS     0x18    /* bit 0 left, 1 right, 2 middle */
+#define IDA_TABLET      0x1C    /* bit 31 VALID, bits 26:16 y, 11:0 x: a tablet's place on the 1080p picture */
+#define IDA_TABLET_VALID (1UL << 31)
+
+/* Iris's SCALE register: how many times the shown screen's pixels are repeated
+   (bits 3:0 across, 19:16 down), to turn a place on the picture into a pixel of
+   the screen. */
+#define IRIS_SCALE_REG  0xEF040014UL
 
 static inline ULONG ida_read(ULONG reg)
 {
@@ -62,11 +69,12 @@ struct mousebase
 /* Object data */
 struct mouse_data
 {
-    VOID (*mouse_callback)(APTR, struct pHidd_Mouse_Event *);
+    VOID (*mouse_callback)(APTR, struct pHidd_Mouse_ExtEvent *);
     APTR callbackdata;
-    struct pHidd_Mouse_Event event;
+    struct pHidd_Mouse_ExtEvent event;
     UWORD buttons;
     UWORD lastx, lasty;                 /* Ida's counters at the last look */
+    ULONG lasttablet;                   /* Ida's TABLET at the last look */
 };
 
 #define MSD(cl)         (&((struct mousebase *)cl->UserData)->msd)
