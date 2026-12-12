@@ -20,6 +20,7 @@ It is `riscv-virt` (QEMU's virt machine) adapted to the Mirage 2000 board. The R
 | console | a 16550 at 0x1000_0000 | the Mirage 2000's UART at 0xEF01_0000 |
 | memory | 128 MB at 0x8000_0000 | fast RAM from 0x1000 up to the Kickstart image (a 128 MB machine); its lowest 8 MB answer MEMF_CHIP |
 | display | none | Iris, the Mirage 2000's display chip: `irisgfx.hidd` (`hidd/iris`) |
+| storage | none | the SD card, through its SPI port: `sdspi.device` (`devs/sdspi`); partition.library and fat-handler in the image |
 
 Three images are built, each with its own kernel command line (a `--defsym` picks one of the strings in
 `kernel/kernel_startup.c`):
@@ -47,6 +48,17 @@ Iris sends 1920 x 1080 and scales the screen up by whole numbers, so the driver 
 RAM (0xE800_0000, where Iris reads), and showing or dragging a screen only reprograms Iris: nothing is copied.
 The mouse pointer is Iris's hardware cursor (a "3 plus 1" sprite, up to 32 x 32, scaled like the screen).
 
+## The SD card: sdspi.device
+
+The card is spoken to in SPI mode through the Mirage 2000's SPI controller (0xEF03_0000), as its boot ROM does:
+`CMD0`, `CMD8`, `ACMD41`, `CMD58` to start, `CMD9` for the size, `CMD17` and `CMD24` one block at a time. The
+device answers the trackdisk commands (the 64-bit ones too) for one unit; at start-up it offers the whole card to
+DOS as a node without a handler, and dosboot's partition scan mounts its partitions (a FAT32 card made on a PC:
+fat-handler). A card with `AROS.boot` (containing `riscv`) is bootable: the Mirage 2000 project builds one with
+AROS's commands and libraries (`make aros` there).
+
+## Iris's chip RAM
+
 Chip RAM is 512 KB of block RAM for now (the 960 x 540 8-bit screen takes 518,400 bytes of it) and the driver
 keeps it for screens; exec's MEMF_CHIP requests are answered from the lowest 8 MB of fast RAM until the
 Mirage 2000's SDRAM becomes chip RAM.
@@ -65,8 +77,9 @@ the whole machine) with `make test-aros`.
 ## Status (December 2026)
 
 The kernel self-tests pass; DOS boots to a shell on the serial port (`core-shell`) or, with the display driver
-for Iris, to its boot console in a window on the screen (`core`). Next: input (keyboard and mouse) and an SD
-card driver.
+for Iris, to its boot console in a window on the screen (`core`). With an SD card in the slot, AROS boots from it
+(`sdspi.device`), loads its commands and libraries from it and runs its Startup-Sequence. Next: input (keyboard
+and mouse).
 
 Changes outside this directory: a `mirage2000` case in `configure.in` and `configure`, and `ACTION_COPY_DIR` in
 `arch/all-native/econsole` (needed to boot to the shell from `ECON:`; useful to any port that does).

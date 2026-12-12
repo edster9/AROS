@@ -58,6 +58,12 @@ GFX_LIBS     := graphics layers intuition keymap
 GFX_DEVS     := console input gameport keyboard
 GFX_HANDLERS := con
 GFX_HIDDS    := hiddclass inputclass gfx keyboard mouse irisgfx
+# Storage: sdspi.device (the SD card, through its SPI port: devs/sdspi),
+# partition.library (dosboot's scan finds the card's partitions) and fat-handler
+# (a card formatted on a PC).
+GFX_LIBS     += partition
+GFX_DEVS     += sdspi
+GFX_HANDLERS += fat
 GFX_KOBJS := $(DOS_KOBJS) \
     $(addprefix $(KOBJSDIR)/, $(addsuffix _library.o, $(GFX_LIBS))) \
     $(addprefix $(KOBJSDIR)/, $(addsuffix _device.o, $(GFX_DEVS))) \
@@ -93,7 +99,8 @@ kernel-mirage2000-riscv-tests: $(OSGENDIR)/boot/core-tests.elf
 #MM     kernel-graphics-kobj kernel-layers-kobj kernel-intuition-kobj kernel-keymap-kobj \
 #MM     kernel-console-kobj kernel-input-kobj kernel-gameport-kobj kernel-keyboard-kobj \
 #MM     kernel-fs-con-kobj kernel-hidd-kobj kernel-hidd-input-kobj kernel-hidd-gfx-kobj \
-#MM     kernel-hidd-kbd-kobj kernel-hidd-mouse-kobj kernel-hidd-irisgfx-kobj
+#MM     kernel-hidd-kbd-kobj kernel-hidd-mouse-kobj kernel-hidd-irisgfx-kobj \
+#MM     kernel-sdspi-kobj kernel-partition-kobj kernel-fs-fat-kobj
 #MM
 kernel-mirage2000-riscv: $(OSGENDIR)/boot/core.elf $(OSGENDIR)/boot/core-shell.elf
 		$(Q)$(NOP)

@@ -1,0 +1,12 @@
+include $(SRCDIR)/config/aros.cfg
+
+# sdspi.device: the Mirage 2000's SD card, through its SPI port, built into the
+# Kickstart image (arch/riscv-mirage2000/kernel/mmakefile.src).
+
+#MM kernel-sdspi : includes
+
+USER_LDFLAGS := -static
+
+%build_module mmake=kernel-sdspi \
+  modname=sdspi modtype=device \
+  files=sdspi_device
