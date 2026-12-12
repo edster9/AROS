@@ -17,26 +17,26 @@ SECTIONS
 {
     . = 0x07800020;
 
+    /*
+     * Each module's code AND constants together, module after module, as on an
+     * Amiga ROM (one input-section list: GNU ld keeps every file's matching
+     * sections together, in link order). exec finds the modules by scanning for
+     * romtags and jumps from each to the end it names (rt_EndSkip); a module
+     * with a second romtag in its constants (dosboot's "DOSBoot cleanup") names
+     * that one, so with all constants after all code the jump skipped every
+     * module in between. (Mirage 2000 change; riscv-virt had one module.)
+     */
     .text : {
         __text_start = .;
         KEEP(*(SORT_NONE(.aros.init*)))
-        *(.text*)                   /* wildcard for "gcc -ffunction-sections" */
-        *(.gnu.linkonce.t.*)
-        . = ALIGN(16);
-        __text_end = .;
-    }
-
-    .rodata : {
-        __rodata_start = .;
-        *(.rodata*)
-        *(.srodata*)
-        *(.gnu.linkonce.r.*)
+        *(.text* .rodata* .srodata* .gnu.linkonce.t.* .gnu.linkonce.r.*)
         *(.eh_frame_hdr)
         *(.eh_frame)
         . = ALIGN(16);
+        __text_end = .;
+        __rodata_start = .;
         __rodata_end = .;
     }
-
     .data : {
         __data_start = .;
         *(.data*)                   /* wildcard for "gcc -fdata-sections" */

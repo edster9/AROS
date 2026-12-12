@@ -30,9 +30,15 @@ CFILES := \
 AFILES := \
         startup
 
-# One static image, no loader or package: everything exec needs to come
-# up, scanned for romtags in place (kernel_startup.c). task.resource
-# opens utility.library at coldstart.
+# One static image, no loader or package (the Amiga's way: a Kickstart ROM with
+# every module in it), scanned for romtags in place (kernel_startup.c).
+#
+# core-tests.elf: everything exec needs to come up (task.resource opens
+# utility.library at coldstart); InitCode returns and the kernel self-tests run.
+#
+# core.elf: that plus DOS: dosboot starts DOS at coldstart and never returns;
+# with no boot device, econsole's ECON: (a console on the kernel's raw debug
+# channel: the UART) is the boot volume and the shell runs there.
 BSP_RES  := kernel task
 BSP_LIBS := exec utility
 
@@ -40,7 +46,26 @@ BSP_KOBJS := \
     $(addprefix $(KOBJSDIR)/, $(addsuffix _resource.o, $(BSP_RES))) \
     $(addprefix $(KOBJSDIR)/, $(addsuffix _library.o, $(BSP_LIBS)))
 
-#MM kernel-mirage2000-riscv: kernel-kernel-kobj kernel-exec-kobj kernel-task-kobj kernel-utility-kobj
+DOS_RES      := bootloader dosboot FileSystem lddemon misc processor shell shellcommands
+DOS_LIBS     := aros debug dos expansion oop
+DOS_DEVS     := timer
+DOS_HANDLERS := econsole ram
+DOS_KOBJS := $(BSP_KOBJS) \
+    $(addprefix $(KOBJSDIR)/, $(addsuffix _resource.o, $(DOS_RES))) \
+    $(addprefix $(KOBJSDIR)/, $(addsuffix _library.o, $(DOS_LIBS))) \
+    $(addprefix $(KOBJSDIR)/, $(addsuffix _device.o, $(DOS_DEVS))) \
+    $(addprefix $(KOBJSDIR)/, $(addsuffix _handler.o, $(DOS_HANDLERS)))
+
+#MM kernel-mirage2000-riscv-tests: kernel-kernel-kobj kernel-exec-kobj kernel-task-kobj kernel-utility-kobj
+#MM
+kernel-mirage2000-riscv-tests: $(OSGENDIR)/boot/core-tests.elf
+		$(Q)$(NOP)
+
+#MM kernel-mirage2000-riscv: kernel-kernel-kobj kernel-exec-kobj kernel-task-kobj kernel-utility-kobj \
+#MM     kernel-aros-kobj kernel-bootloader-kobj kernel-debug-kobj kernel-dos-kobj kernel-dosboot-kobj \
+#MM     kernel-econsole-kobj kernel-expansion-kobj kernel-filesystem-kobj kernel-fs-ram-kobj \
+#MM     kernel-lddemon-kobj kernel-misc-kobj kernel-oop-kobj kernel-processor-kobj kernel-shell-kobj \
+#MM     kernel-shellcommands-kobj kernel-timer-kobj
 #MM
 kernel-mirage2000-riscv: $(OSGENDIR)/boot/core.elf
 		$(Q)$(NOP)
@@ -53,7 +78,12 @@ ELFCORELIBS += -L$(CROSSTOOLSDIR)/lib/gcc/$(AROS_TARGET_CPU)-aros/$(TARGET_GCC_V
 endif
 
 # Kept unstripped (the Mirage 2000 tools wrap it into a KICK image; the symbols serve a crash dump)
-$(OSGENDIR)/boot/core.elf: $(BSP_KOBJS) $(SRCDIR)/$(CURDIR)/ldscript.lds
+$(OSGENDIR)/boot/core-tests.elf: $(BSP_KOBJS) $(SRCDIR)/$(CURDIR)/ldscript.lds
+		@$(ECHO) "Creating   $@"
+		%mkdirs_q $(OSGENDIR)/boot
+		@$(KERNEL_LD) -Map $(OSGENDIR)/boot/core-tests.map -T $(SRCDIR)/$(CURDIR)/ldscript.lds -o $@ $(filter %.o,$^) $(ELFCORELIBS)
+
+$(OSGENDIR)/boot/core.elf: $(DOS_KOBJS) $(SRCDIR)/$(CURDIR)/ldscript.lds
 		@$(ECHO) "Creating   $@"
 		%mkdirs_q $(OSGENDIR)/boot
 		@$(KERNEL_LD) -Map $(OSGENDIR)/boot/core.map -T $(SRCDIR)/$(CURDIR)/ldscript.lds -o $@ $(filter %.o,$^) $(ELFCORELIBS)

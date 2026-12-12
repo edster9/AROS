@@ -62,7 +62,9 @@ extern char __kernel_end[];
  * log (DINITCODE, DINITRESIDENT) prints only with sysdebug= in
  * KRN_CmdLine (rom/exec/prepareexecbase.c).
  */
-static const char defaultCmdLine[] = "testsched testfpu testdisable testcache testpreempt";
+/* econsole: with no boot device, DOS boots to a shell on ECON: (our UART);
+   the tests run only in an image without DOS (InitCode returns there) */
+static const char defaultCmdLine[] = "econsole testsched testfpu testdisable testcache testpreempt";
 
 #define BOOTTAG_MAX 12
 static struct TagItem BootTags[BOOTTAG_MAX];
@@ -304,6 +306,9 @@ void __attribute__((noreturn)) kernel_cstart(unsigned long hartid, void *fdt,
             krnUartPutStr("[boot] FAIL: krnPrepareExecBase failed\n");
             krnBoardExit(FAIL_EXEC);
         }
+
+        /* The tick is exec's VBLANK: timer.device counts it */
+        SysBase->VBlankFrequency = 100;
 
         krnUartPutStr("exec:      SysBase @ ");
         krnUartPutHex((IPTR)SysBase);
