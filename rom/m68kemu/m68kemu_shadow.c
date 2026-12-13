@@ -30,7 +30,7 @@ extern ULONG shadow_register(struct M68KEmuContext *ctx, ULONG m68k_addr, void *
 extern void *shadow_lookup(struct M68KEmuContext *ctx, ULONG m68k_addr);
 extern void  shadow_remove(struct M68KEmuContext *ctx, ULONG m68k_addr);
 
-/* ── Generated layout tables (297 structs, 3173 fields) ── */
+/* ── Generated layout tables (297 structs, 3163 fields) ── */
 /*
  * An SMP exec keeps the running task, the quantum and the nest counts per
  * CPU. ExecBase has placeholders of the same size and position there.
@@ -219,15 +219,13 @@ void m68k_process_streams(struct M68KEmuContext *ctx, ULONG mproc, struct Task *
 /* A Process's own port, pr_MsgPort, in the guest Process. Its bytes are
    written from the native port when a lookup makes a guest Process, when
    the main Process is set up with the 68k ExecBase, and again when the
-   main task first looks it up: ln_Type NT_MSGPORT, the native mp_Flags
-   and mp_SigBit (a program waits on 1 << mp_SigBit itself), mp_SigTask
+   main task takes over before execution: ln_Type NT_MSGPORT, the native
+   mp_Flags and mp_SigBit (a program waits on 1 << mp_SigBit itself), mp_SigTask
    pointing at this guest Process, and a valid empty list that stays
    empty, because native messages are not shown here. GetMsg and WaitPort
-   reach the native port only once the port is registered: for a Process
-   made by a lookup, at once; for the main Process, only at that first
-   lookup of the main task (FindTask and friends). Until then a program
-   that takes the Process from SysBase->ThisTask and waits on its
-   pr_MsgPort wakes on the right signal but never gets the message. */
+   reach the native port once it is registered, when a lookup creates a
+   Process shadow or when the main task takes over. The main program can
+   use the port from SysBase->ThisTask as soon as it starts. */
 void m68k_process_port(struct M68KEmuContext *ctx, ULONG mproc, struct Task *task)
 {
     struct MsgPort *port = &((struct Process *)task)->pr_MsgPort;
@@ -689,6 +687,11 @@ ULONG shadow_create(struct M68KEmuContext *ctx,
             M68KEmu_HeapFree(ctx, m, layout->m68k_size);
             return 0;
         }
+        if (!strcmp(layout->name, "Task") || !strcmp(layout->name, "Process"))
+        {
+            m68k_write16(ctx, m + M68K_TC_TRAPALLOC, M68K_DEFAULT_TRAPALLOC);
+            m68k_write32(ctx, m + M68K_TC_TRAPCODE, M68KEMU_FAULT_STUB);
+        }
     }
     {
         /* a library base keeps its m68k node: it is linked into the
@@ -948,6 +951,244 @@ struct TagItem *m68k_to_native_taglist(struct M68KEmuContext *ctx, ULONG m68k_ad
     return m68k_to_native_taglist_typed(ctx, m68k_addr, NULL);
 }
 
+static BOOL asl_string_in_mem(struct M68KEmuContext *ctx, ULONG addr)
+{
+    return m68k_in_mem(ctx, addr, 1) &&
+           memchr(ctx->mem + addr, 0, ctx->mem_size - addr) != NULL;
+}
+
+/* Convert an m68k ASL tag list explicitly by tag type. For a FontRequester,
+   pens tracks the effective pen-table addresses and maximum counts across
+   AllocAslRequest() and later AslRequest() calls. */
+struct TagItem *m68k_to_native_asl_taglist(struct M68KEmuContext *ctx, ULONG m68k_addr,
+                                           struct M68KAslPenState *pens)
+{
+    struct TagItem *ht;
+    int n = 0, max = 256;
+    ULONG p = m68k_addr, guard = 0;
+    ULONG max_front = pens ? pens->max_front : 32; /* native def_fontreq defaults */
+    ULONG max_back = pens ? pens->max_back : 32;
+    ULONG cur_front = pens ? pens->front_pens : 0;
+    ULONG cur_back = pens ? pens->back_pens : 0;
+    BOOL have_pens = FALSE;
+
+    if (!m68k_addr) return NULL;
+    ht = (struct TagItem *)AllocVec((max + 3) * sizeof(struct TagItem), MEMF_CLEAR);
+    if (!ht) return NULL;
+
+    while (p && n < max && guard++ < 2048)
+    {
+        ULONG tag = m68k_read32(ctx, p), v = m68k_read32(ctx, p + 4);
+        IPTR d = v;
+
+        if (tag == TAG_DONE) break;
+        if (tag == TAG_MORE) { p = v; continue; }
+        if (tag == TAG_SKIP) { p += 8 * (v + 1); continue; }
+        if (tag == TAG_IGNORE) { p += 8; continue; }
+
+        switch (tag)
+        {
+        /* Program hooks, 68k-layout struct/pointer-array tags (TextAttr,
+           ModeList, CustomSMList), and host-endian sort-query out-pointers
+           are never passed to native ASL. */
+        case ASLFR_HookFunc:
+        case ASLFR_FilterFunc:
+        case ASLSM_FilterFunc:
+        case ASLFR_IntuiMsgFunc:
+        case ASLFR_TextAttr:
+        case ASLFO_ModeList:
+        case ASLSM_CustomSMList:
+        case ASLFR_GetSortBy:
+        case ASLFR_GetSortDrawers:
+        case ASLFR_GetSortOrder:
+            p += 8;
+            continue;
+
+        /* String and parsed-pattern tags: NULL stays NULL; a non-NULL program
+           address is passed only when its NUL terminator lies inside
+           program memory, otherwise the tag is dropped. */
+        case ASLFR_TitleText:
+        case ASLFR_InitialFile:
+        case ASLFR_InitialDrawer:
+        case ASLFR_InitialPattern: /* also ASLFO_InitialName */
+        case ASLFR_PositiveText:
+        case ASLFR_NegativeText:
+        case ASLFR_PubScreenName:
+        case ASLFR_RejectPattern:
+        case ASLFR_AcceptPattern:
+        case ASLFO_SampleText:
+            if (v)
+            {
+                if (!asl_string_in_mem(ctx, v))
+                {
+                    p += 8;
+                    continue;
+                }
+                d = M68KEmu_GuestValue(ctx, v, (IPTR)(ctx->mem + v));
+            }
+            break;
+
+        /* Native object tags: NULL stays NULL; non-NULL must resolve through
+           a handle or registered shadow, never raw program memory. */
+        case ASLFR_Window:
+        case ASLFR_Screen:
+        case ASLFR_Locale:
+            if (v)
+            {
+                void *nat = v >= M68KEMU_HANDLE_BASE
+                            ? m68k_to_host_or_shadow(ctx, v)
+                            : shadow_lookup(ctx, v);
+                if (!nat)
+                {
+                    p += 8;
+                    continue;
+                }
+                d = (IPTR)nat;
+            }
+            break;
+
+        /* Byte arrays of pen numbers (no endianness conversion). Checked after
+           scanning the list against the effective MaxFrontPen/MaxBackPen. */
+        case ASLFO_FrontPens:
+        case ASLFO_BackPens:
+            have_pens = TRUE;
+            d = v;
+            break;
+
+        case ASLFO_MaxFrontPen:
+            max_front = (UWORD)v;
+            d = v;
+            break;
+
+        case ASLFO_MaxBackPen:
+            max_back = (UWORD)v;
+            d = v;
+            break;
+
+        /* Numeric, boolean, flag, and UserData tags stay raw numbers
+           regardless of value (so large dimensions or display IDs are never
+           mistaken for program pointers). */
+        case ASLFR_InitialLeftEdge:
+        case ASLFR_InitialTopEdge:
+        case ASLFR_InitialWidth:
+        case ASLFR_InitialHeight:
+        case ASLFO_InitialSize:
+        case ASLFO_InitialStyle:
+        case ASLFO_InitialFlags:
+        case ASLFO_InitialFrontPen:
+        case ASLFO_InitialBackPen:
+        case ASLFO_MinHeight:
+        case ASLFO_MaxHeight:
+        case ASLFR_Flags1: /* also ASLFO_Flags */
+        case ASLFR_Flags2:
+        case ASLFR_PrivateIDCMP:
+        case ASLFR_SleepWindow:
+        case ASLFR_DoSaveMode: /* also ASLFO_DoFrontPen */
+        case ASLFR_DoMultiSelect: /* also ASLFO_DoBackPen */
+        case ASLFR_DoPatterns: /* also ASLFO_DoStyle */
+        case ASLFR_DrawersOnly: /* also ASLFO_DoDrawMode */
+        case ASLFO_FixedWidthOnly:
+        case ASLFR_UserData:
+        case ASLFO_InitialDrawMode:
+        case ASLFR_RejectIcons:
+        case ASLFR_FilterDrawers:
+        case ASLSM_InitialDisplayID:
+        case ASLSM_InitialDisplayWidth:
+        case ASLSM_InitialDisplayHeight:
+        case ASLSM_InitialDisplayDepth:
+        case ASLSM_InitialOverscanType:
+        case ASLSM_InitialAutoScroll:
+        case ASLSM_InitialInfoOpened:
+        case ASLSM_InitialInfoLeftEdge:
+        case ASLSM_InitialInfoTopEdge:
+        case ASLSM_DoWidth:
+        case ASLSM_DoHeight:
+        case ASLSM_DoDepth:
+        case ASLSM_DoOverscanType:
+        case ASLSM_DoAutoScroll:
+        case ASLSM_PropertyFlags:
+        case ASLSM_PropertyMask:
+        case ASLSM_MinWidth:
+        case ASLSM_MaxWidth:
+        case ASLSM_MinHeight:
+        case ASLSM_MaxHeight:
+        case ASLSM_MinDepth:
+        case ASLSM_MaxDepth:
+        case ASLFR_SetSortBy:
+        case ASLFR_SetSortDrawers:
+        case ASLFR_SetSortOrder:
+        case ASLFR_InitialShowVolumes:
+        case ASLFR_PopToFront:
+        case ASLFR_Activate:
+        default:
+            d = v;
+            break;
+        }
+        ht[n].ti_Tag = tag;
+        ht[n].ti_Data = d;
+        n++;
+        p += 8;
+    }
+    if (have_pens || cur_front || cur_back)
+    {
+        int out = 0;
+
+        for (int i = 0; i < n; i++)
+        {
+            if (ht[i].ti_Tag == ASLFO_FrontPens || ht[i].ti_Tag == ASLFO_BackPens)
+            {
+                BOOL is_front = ht[i].ti_Tag == ASLFO_FrontPens;
+                ULONG addr = (ULONG)ht[i].ti_Data;
+
+                if (!addr)
+                {
+                    if (is_front)
+                        cur_front = 0;
+                    else
+                        cur_back = 0;
+                }
+                else
+                {
+                    ULONG need = is_front ? max_front : max_back;
+
+                    if (!m68k_in_mem(ctx, addr, need ? need : 1))
+                        continue;
+                    ht[i].ti_Data = M68KEmu_GuestValue(ctx, addr, (IPTR)(ctx->mem + addr));
+                    if (is_front)
+                        cur_front = addr;
+                    else
+                        cur_back = addr;
+                }
+            }
+            ht[out++] = ht[i];
+        }
+        n = out;
+        if (cur_front && !m68k_in_mem(ctx, cur_front, max_front ? max_front : 1))
+        {
+            ht[n].ti_Tag = ASLFO_FrontPens;
+            ht[n].ti_Data = 0;
+            n++;
+            cur_front = 0;
+        }
+        if (cur_back && !m68k_in_mem(ctx, cur_back, max_back ? max_back : 1))
+        {
+            ht[n].ti_Tag = ASLFO_BackPens;
+            ht[n].ti_Data = 0;
+            n++;
+            cur_back = 0;
+        }
+    }
+    if (pens)
+    {
+        pens->front_pens = cur_front;
+        pens->back_pens = cur_back;
+        pens->max_front = (UWORD)max_front;
+        pens->max_back = (UWORD)max_back;
+    }
+    ht[n].ti_Tag = TAG_DONE;
+    return ht;
+}
+
 void free_native_taglist(struct TagItem *tags)
 {
     if (tags) FreeVec(tags);
@@ -1103,11 +1344,20 @@ ULONG shadow_init_execbase(struct M68KEmuContext *ctx, ULONG m68k_base, void *na
     /* AFF_68010 (1) | AFF_68020 (2) | AFF_68030 (4) | AFF_68040 (8) | AFF_FPU40 (0x40) */
     m68k_write16(ctx, m68k_base + M68K_EXECBASE_ATTNFLAGS, M68K_ATTNFLAGS_040FPU);
 
+    /* Classic AmigaOS reserves TRAP #15 (bit 15) in TaskTrapAlloc; AROS
+       leaves native SysBase->TaskTrapAlloc at 0 and the row is unmapped. */
+    m68k_write16(ctx, m68k_base + M68K_EXECBASE_TASKTRAPALLOC, M68K_DEFAULT_TRAPALLOC);
+
     /* VBlankFrequency (530) and PowerSupplyFrequency (531): the emulator's
        vertical blank runs at 50 Hz; programs divide by these to turn ticks
        into seconds */
     ctx->mem[m68k_base + 530] = 50;
     ctx->mem[m68k_base + 531] = 50;
+
+    /* TaskTrapCode (304) has no layout row because the native field holds
+       AROS's host handler; point 68k code at the fault stub so handlers
+       that chain to the default land there instead of address 0. */
+    m68k_write32(ctx, m68k_base + M68K_EXECBASE_TASKTRAPCODE, M68KEMU_FAULT_STUB);
 
     /* Override ThisTask — create a Process shadow in containment space.
        The synced value is a truncated native pointer, unusable by m68k code. */
@@ -1126,8 +1376,18 @@ ULONG shadow_init_execbase(struct M68KEmuContext *ctx, ULONG m68k_base, void *na
         if (m68k_proc)
         {
             shadow_sync(ctx, tl, m68k_proc, task);
-            /* tc_UserData is the program's own and no layout row writes it:
-               it starts with 0, in a block the heap does not clear */
+            /* tc_TrapAlloc, tc_TrapAble, tc_TrapData, tc_TrapCode and
+               tc_UserData are the program's own and no layout row writes
+               them: initialize them explicitly in a block the heap does not
+               clear. Classic AmigaOS starts tc_TrapAlloc at 0x8000 with
+               TRAP #15 reserved (on AROS tc_UnionETask holds the native
+               ETask pointer under TF_ETASK). tc_TrapCode starts at the fault
+               stub so chaining to the default stops cleanly instead of
+               jumping to address 0 */
+            m68k_write16(ctx, m68k_proc + M68K_TC_TRAPALLOC, M68K_DEFAULT_TRAPALLOC);
+            m68k_write16(ctx, m68k_proc + M68K_TC_TRAPABLE, 0);
+            m68k_write32(ctx, m68k_proc + M68K_TC_TRAPDATA, 0);
+            m68k_write32(ctx, m68k_proc + M68K_TC_TRAPCODE, M68KEMU_FAULT_STUB);
             m68k_write32(ctx, m68k_proc + M68K_TC_USERDATA, 0);
             m68k_task_stack(ctx, m68k_proc, task);
             /* Set pr_CLI if running from CLI — build a real m68k CLI struct */

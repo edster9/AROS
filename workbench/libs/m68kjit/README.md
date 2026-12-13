@@ -11,8 +11,8 @@ aarch64, x86_64 and riscv64. Each one's is in `arch/<cpu>-all/m68kjit`.
 ## What it is
 
 The interface between the two libraries is the one `m68kemu.library` has
-for an engine, version 1.1, with the 1.0 base profile and the MC68040
-FPU profile:
+for an engine, version 1.2, with the 1.0 base profile, the MC68040
+FPU profile and optional arithmetic FPU exception delivery:
 `rom/m68kemu/m68kemu_engine.h`, specified in
 `rom/m68kemu/ENGINE.md`. The library has one function, `M68KJit_GetEngine()`
 at LVO -30, which returns a table of twelve operations: the nine of the
@@ -25,9 +25,11 @@ does not execute, the end of a bounded slice. It never calls the host
 except for single accesses to memory ranges the host asked to see. Library
 calls, tasks, interrupts and locking stay in `m68kemu.library`.
 
-`m68kemu.library` runs the engine under its interpreter: each of its
-execution loops tries an engine slice first, and whatever instruction the
-engine stops at without executing it is one step of the interpreter.
+`m68kemu.library` runs the engine under its interpreter: the loops that run
+the program, a child task or an ordinary callback try an engine slice
+first, and an instruction the engine stops at without executing it is one
+step of the interpreter, unless the host delivers an FPU exception there
+itself.
 `rom/m68kemu/INTERNALS.md` describes that side.
 
 ## Files
@@ -63,8 +65,65 @@ The base profile is for one processor, in supervisor mode with the interrupt
 stack, the mode `m68kemu.library` gives every CPU. It has no MMU and no
 interrupts of its own. A domain created with the FPU profile also executes
 the MC68040 FPU instructions in software (`rom/m68kemu/ENGINE.md`,
-section 2), outside translated blocks; an instruction that would raise an
-enabled arithmetic FP exception is declined before it does anything, and
+section 2), outside translated blocks.
+
+The software service also covers `FSCALE`, `FGETEXP`, `FGETMAN`, `FMOD`
+and `FREM` with integer arithmetic. `FGETEXP` and `FGETMAN` return exact
+extended results without setting INEX2.
+`FMOD` and `FREM` put the XOR of the operand signs in the top bit of the
+FPSR quotient byte and the low seven bits of a defined quotient's
+magnitude in the rest. They clear the byte for an invalid operation or
+NaN propagation, including when 1.2 delivery holds OPERR or SNAN.
+`FSCALE`, `FMOD` and `FREM` leave nonzero single- and double-precision
+denormal results normalized in the register. A finite `FSCALE` factor
+leaves an infinite destination with a zero significand.
+
+Overflow in `FSCALE`, `FMOD` and `FREM` also sets INEX2. The emulated
+68040 reference with the FPSP active omitted INEX2 on these overflows.
+For `FSCALE` below the extended exponent range or with a denormal
+destination, the reference can omit INEX2 on underflow and truncate
+where the engine rounds. In single or double precision, the reference
+can leave a denormal destination scaled by zero unchanged, while the
+engine rounds it to the FPCR precision. With 1.2 delivery the five
+operations follow the engine's register-destination rules for enabled
+exceptions. No enabled exception reached the program's handler in the
+reference run. With UNFL enabled and a tiny `FREM` result, the engine
+writes the default result and the reference left a different,
+normalized value in the destination.
+
+Packed decimal operands and the reserved FPCR precision still decline
+for these five operations. Undefined `FMOVECR` selectors still decline.
+
+The service also completes `FETOX`, `FETOXM1`, `FTENTOX`, `FLOGN`,
+`FLOG10` and `FLOGNP1` through `run()` and the prefetched step. These
+operations accept FP registers and binary scalar sources, including
+denormals, and use the FPCR precision, its exponent range and the
+FPCR rounding mode. Inexact results set INEX2. Packed decimal sources
+and the reserved FPCR precision decline. Nonzero single- and
+double-precision denormal results keep the precision's minimum exponent
+and a clear integer bit. Infinite results have a zero significand.
+See `rom/m68kemu/ENGINE.md`, section 2, for rounding limits and
+differences from the emulated 68040 reference with the FPSP active.
+
+The service also completes `FSIN`, `FCOS`, `FTAN`, `FSINCOS`,
+`FATAN`, `FASIN`, `FACOS`, `FATANH`, `FSINH`, `FCOSH` and
+`FTANH` through both FPU entry points with the same FPCR and
+exception rules. The circular reduction bounds the angle for the
+exact source value throughout the extended range. When `FSINCOS`
+writes results, it writes cosine before sine. It takes the condition
+codes from sine and combines exceptions from both results. See
+`rom/m68kemu/ENGINE.md`, section 2, for the bounds and the differences
+from the emulated 68040 with the FPSP active.
+
+Of the arithmetic forms, only packed decimal operands, the reserved
+FPCR precision where used, and undefined `FMOVECR` selectors stay
+outside the software service.
+
+A move out with 1.2 delivery and a full output record reports an enabled
+arithmetic FP exception after the store. Other enabled arithmetic exceptions
+are held until the next FP instruction other than FSAVE or FRESTORE.
+Without delivery or with a short record, the engine declines the trapping
+instruction before effects.
 BSUN and a taken FTRAPcc end the run for the host. A domain without the
 profile stops at every FPU instruction with the LC040 Line-F exception. An instruction outside what it translates
 ends the run before anything of it is done, and the host executes it.
@@ -94,11 +153,13 @@ translations nothing finds any more, and for it they are only emptied. If
 there is no memory for the next size, the engine also keeps the size it
 has and only drops the translations.
 
-The engine allocates and frees this memory inside `run()`. A host calls
+The engine allocates this memory when the domain is created and frees it
+when the domain is destroyed. Only the doubling allocates and frees inside
+`run()`. A host calls
 `run()` from a task, as `m68kemu.library` does under its program lock, not
 from an interrupt.
 
-A CPU takes about 200 bytes and one byte for each 4 KiB page of guest
+A CPU takes about 420 bytes and one byte for each 4 KiB page of program
 memory.
 
 ## Checks

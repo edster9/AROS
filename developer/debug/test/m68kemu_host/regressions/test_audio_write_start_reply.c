@@ -30,6 +30,7 @@ typedef bool BOOL;
 #define MEMF_CLEAR 2
 #define IOF_QUICK 1
 #define IOERR_OPENFAIL (-1)
+#define IOERR_UNITBUSY (-6)
 #define IOERR_ABORTED (-2)
 #define IOERR_NOCMD (-3)
 #define IOERR_BADLENGTH (-4)
@@ -66,7 +67,9 @@ typedef bool BOOL;
 #define D(log)
 #define timeval FixtureTimeVal
 
-struct Device { int unused; };
+#define M68K_LIB_VERSION 20
+#define M68K_LIB_REVISION 22
+struct Device { struct { UWORD lib_Version, lib_Revision; } dd_Library; };
 struct Unit;
 struct Task { ULONG tc_SigAlloc; };
 struct Node {
@@ -118,6 +121,7 @@ struct InputEvent {
 #include "audio_map.inc"
 struct M68KEmuContext {
     UBYTE *mem;
+    struct { ULONG depth; } gil;
     ULONG mem_size, num_libs, num_shadows;
     BOOL trace_calls, trace_end;
     char program_name[32];
@@ -277,6 +281,7 @@ static ULONG M68KEmu_SetupLibBase(struct M68KEmuContext *ctx, ULONG num, CONST_S
 static ULONG m68k_bptr_out(struct M68KEmuContext *ctx, BPTR b) { return b; }
 static void m68k_gil_release(struct M68KEmuContext *ctx) {}
 static void m68k_gil_obtain(struct M68KEmuContext *ctx) {}
+static BOOL m68k_guest_write_guarded(struct M68KEmuContext *ctx, ULONG addr, ULONG size) { return FALSE; }
 static void AddTime(struct timeval *d, const struct timeval *s) {}
 static void SubTime(struct timeval *d, const struct timeval *s) {}
 static LONG CmpTime(const struct timeval *d, const struct timeval *s) { return 0; }
@@ -382,6 +387,7 @@ void m68k_paula_attach(struct M68KEmuContext *ctx, struct IORequest *io);
 void m68k_paula_free(struct M68KEmuContext *ctx);
 #endif
 BOOL m68k_release_audio_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m);
+IPTR m68k_AbortIO(struct M68KEmuContext *ctx, void *cpu);
 static void Delay(ULONG ticks)
 {
     /* The fixture only waits for replies it has already completed. */

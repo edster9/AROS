@@ -88,12 +88,45 @@ FRESTORE of an idle frame keeps the registers.
 
 ## Integer rounding and single-significand arithmetic
 
-`make check-fpu-misc` runs 3,708 Python rational reference vectors in
+`make check-fpu-misc` runs Python rational reference vectors in
 both host builds. The vectors check `FINT`, `FINTRZ`, `FSGLMUL` and
 `FSGLDIV`, including input truncation, precision overrides, signed zero,
-special values, and extended range. The C fixture also checks the
-prefetched step, routed operands, enabled exceptions and the six FPSP
-declines. This target can run without Moira.
+special values, and extended range. They also check `FSCALE`, `FGETEXP`,
+`FGETMAN`, `FMOD` and `FREM`. The C fixture also checks the
+prefetched step, routed operands, enabled exceptions and declines.
+Its register cases check exact extraction without INEX2 and clearing
+the quotient byte on invalid operations and NaN propagation. They also
+check that `FSCALE`, `FMOD` and `FREM` leave nonzero single- and
+double-precision denormal results normalized in the register and that
+a finite `FSCALE` factor leaves an infinite destination with a zero
+significand. The fixtures expect INEX2 alongside OVFL on overflow, the
+engine's register-destination rules for enabled exceptions, and the
+engine's default result for an enabled `FREM` underflow with 1.2
+delivery. The decline cases cover undefined `FMOVECR` selectors,
+extended `FGETMAN` from Dn and packed decimal `FSCALE`. This target can
+run without Moira.
+
+`rom/m68kemu/ENGINE.md`, section 2, lists where a run on an emulated
+68040 with the FPSP active differs from these expectations.
+
+## Exponentials and logarithms
+
+`make check-fpu-trans` checks `FETOX`, `FETOXM1`, `FTENTOX`, `FLOGN`,
+`FLOG10` and `FLOGNP1` in both host builds and can run without Moira.
+The vectors also cover `FLOG2` and `FTWOTOX`, with cases for special
+values, exact results, FPCR rounding modes, denormals and range
+limits. The C fixture also checks scalar sources, the prefetched
+step, routed operands, exception masks and declines.
+
+## Trigonometric, inverse and hyperbolic functions
+
+`make check-fpu-trig` checks the trigonometric, inverse and hyperbolic
+instructions in both host builds and can run without Moira. It reads
+arithmetic-format vectors with the cosine sign/exponent and significand
+appended for `FSINCOS`. The C fixture checks special values, FPCR
+rounding modes, range limits, register aliasing, scalar and routed
+operands, the prefetched step, held exceptions, exception masks and
+declines.
 
 ## Enabled exceptions
 
@@ -102,10 +135,13 @@ The private seam makes `run()` report the arithmetic exceptions with
 their internal frames. A domain with the FPU alone, as the profile gives
 it, declines those instructions before any effect and still reports BSUN
 and a taken `FTRAPcc`; the `fpu-profile-declines` group checks that.
+The `fpu-delivery-*` groups cover negotiation, move-out and held reports
+through `run()` and `fpu_step()`, old or short records and retries, per-CPU
+state, opcode-only delivery and the frame FSAVE sees after RTE.
 
 ## What is checked
 
-28 groups. A stub host owns the guest memory (1 MiB in most groups, 16 or
+35 groups. A stub host owns the guest memory (1 MiB in most groups, 16 or
 32 MiB where a check needs it), answers the accesses
 the engine sends it as `m68kemu.library` does for its ranges (CIA and
 custom chip pages, the low-memory guard, the bitplane mirror, reads outside
@@ -116,6 +152,7 @@ memory as 0), and dispatches the few library calls the test programs make.
 | `discovery`, `size-and-version` | the table of operations, and every size and version check of the interface |
 | `lifecycle-and-leaks`, `allocation-failure` | creation and destruction in every order the interface allows, with every allocation made to fail once, and nothing left allocated |
 | `registers` | reading and writing every register, and the values the status register may hold |
+| `fpu-profile`, `fpu-profile-domain`, `fpu-state`, `fpu-dispatch`, `fpu-exact`, `fpu-bus`, `fpu-control` | profile negotiation and selection, per-CPU state, FPU dispatch and command fetch, exact FMOVE results, bus accesses and control register moves |
 | `program`, `a-line`, `budget`, `block-limits` | 68k programs with known results (a checksum, a sort); the exits at A-line opcodes; slices and their instruction counts |
 | `sentinels-and-fetch`, `faults`, `exceptions-and-unsupported` | a PC outside memory, an odd PC, and the instructions the engine reports without executing them |
 | `memory-routing`, `custom-page`, `endian`, `map-change-fetch` | which accesses go to the host and which do not, at every width and alignment, and a changed map |

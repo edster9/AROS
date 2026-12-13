@@ -60,6 +60,7 @@ struct M68KHeapRegion
 struct M68KThunkEntry;
 struct RDArgs;
 struct M68KBitmapPlanes;
+struct M68KAslRequester;
 struct M68KGilWaiter;
 struct M68KEngineCPURef;
 struct M68KChipsetWaiter;
@@ -245,6 +246,7 @@ struct M68KEmuContext
     #define M68KEMU_MAX_PUBSCREEN_LOCKS 16
     APTR    pubscreen_locked[M68KEMU_MAX_PUBSCREEN_LOCKS];  /* struct Screen * the copy holds a visitor lock on */
     UWORD   num_pubscreen_locked;
+    struct M68KAslRequester *asl_requesters; /* native requesters owned by this context */
 
     /* m68k Gadget <-> native copy (AddGList & co translate the list) */
     #define M68KEMU_MAX_GADGETS 256
@@ -270,6 +272,11 @@ struct M68KEmuContext
         struct IORequest *native;
         UBYTE kind;
         BOOL pending;
+        /* DoIO wait, or the independent copy-out hold when draining is set. */
+        BOOL waiting;
+        /* True while the bridge holds this request across a call that can
+           release the program lock (Paula attach, holder check, free or close). */
+        BOOL draining;
         struct MsgPort *ownport;
         struct M68KIoMap *audio_owner;
     } ioreqs[M68KEMU_MAX_IOREQS];
@@ -482,6 +489,7 @@ struct M68KEmuContext
     struct Task *eng_caller;        /* task inside that engine call, NULL when none */
     struct M68KEngWaiter *eng_waiters; /* tasks that wait for that call to return */
     BOOL    eng_irq_deferred;       /* a chipset request held back during the call */
+    ULONG   eng_caps;               /* the capabilities the domain was made with */
     BOOL    eng_invalidate_pending;
     BOOL    eng_fault;              /* the engine failed: the result of the run is 20 */
     BOOL    eng_map_ok;             /* the map tells the engine all the host has to see */
@@ -574,6 +582,7 @@ void  m68k_input_cleanup(struct M68KEmuContext *ctx);
 BOOL  m68k_release_audio_copy(struct M68KEmuContext *ctx, struct M68KIoMap *m);
 void  m68k_watchdog_start(struct M68KEmuContext *ctx);
 void  m68k_log(struct M68KEmuContext *ctx, const char *fmt, ...);
+void  m68k_log_info(struct M68KEmuContext *ctx, const char *fmt, ...);
 void  m68k_sync_windowptr(struct M68KEmuContext *ctx);
 ULONG M68KEmu_GetVBR(void *cpu);
 ULONG M68KEmu_Call68k(struct M68KEmuContext *ctx, void *outer_cpu, ULONG entry, const ULONG regs[15]);
@@ -641,6 +650,7 @@ void  m68k_port_twins_cleanup(struct M68KEmuContext *ctx);
 ULONG m68k_msg_from_native(struct M68KEmuContext *ctx, struct Message *m);
 void  m68k_reply(struct M68KEmuContext *ctx, ULONG mmsg);
 ULONG m68k_process_of(struct M68KEmuContext *ctx, struct Task *task);
+ULONG m68k_task_shadow(struct M68KEmuContext *ctx, struct Task *task);
 void  m68k_task_stack(struct M68KEmuContext *ctx, ULONG mtask, struct Task *task);
 ULONG M68KEmu_RunTask(struct M68KEmuContext *ctx, ULONG entry, ULONG stacktop, const ULONG regs[15]);
 ULONG m68k_ioreq_of(struct M68KEmuContext *ctx, APTR native);
@@ -648,6 +658,7 @@ void  m68k_ioreq_out(struct M68KEmuContext *ctx, APTR native);
 ULONG m68k_ioreq_getmsg(struct M68KEmuContext *ctx, struct Message *msg);
 void  m68k_watchdog_stop(struct M68KEmuContext *ctx);
 /* m68kemu_thunks.c */
+void  m68k_asl_cleanup(struct M68KEmuContext *ctx);
 void  m68k_publish_screens(struct M68KEmuContext *ctx, ULONG ib, struct Library *native);
 void  m68k_publish_gfxbase(struct M68KEmuContext *ctx, ULONG gb, struct Library *native);
 void  m68k_gfxbase_cleanup(struct M68KEmuContext *ctx);

@@ -229,9 +229,10 @@ M68KEmu_Execute(ctx):
      (except 10) at the FAULT stub, then plant the interrupt stub (0x140) and
      point the level 1–6 autovectors (25–30) at it; allocate the 8 KB interrupt stack
   10. running = TRUE, low_guard = TRUE, m68k_gil_obtain(); attach engine if
-      selected; if still running, m68k_wbstartup_queue() puts wb_startup on
-      pr_MsgPort (after all host setup DOS calls such as watchdog and chipset
-      settings have finished)
+      selected; if still running, bind the main Process with m68k_process_of()
+      if its shadow exists and the running task is a Process, then use
+      m68k_wbstartup_queue() to put wb_startup on pr_MsgPort (after all host
+      setup DOS calls such as watchdog and chipset settings have finished)
   11. while (ctx->running):
         record PC in pc_ring[512]
         raise the vertical blank (level 3) when due and not Disable()d
@@ -239,7 +240,8 @@ M68KEmu_Execute(ctx):
         stop with a message if PC is outside memory
         cpu.execute()
         every 65536 instructions (1024 with input handlers): m68k_gil_yield()
-  12. exit_code = D0; m68k_ts_drop(); m68k_gil_release(); stop the watchdog
+  12. exit_code = D0; m68k_chipset_irq_task_drop(); m68k_ts_drop();
+      m68k_gil_release(); stop the watchdog
 ```
 
 `setup_and_execute()` in `m68kemu_run.c` runs this either inline (`stackSize ==
@@ -281,7 +283,9 @@ slice is in `m68kemu_moira.cpp`. Without the variable none of it runs.
   interpreter otherwise, with the reason in the line; anything else, or a value
   of 31 characters or more, is -1. The engine's domain is made with the
   MC68040 FPU profile when the engine offers it (`ENGINE.md`, section 2),
-  otherwise with the base profile.
+  otherwise with the base profile, and with the delivery of the enabled
+  arithmetic FPU exceptions (interface 1.2) when the engine offers that
+  too.
 - **Every CPU stays an `AROSMoira`.** It keeps the registers the thunks use and
   takes every exception, interrupt and library call. With the engine it also has
   an engine CPU (`eng_cpu`), made by the task that holds the program lock. Child
@@ -308,12 +312,60 @@ slice is in `m68kemu_moira.cpp`. Without the variable none of it runs.
 - **What the engine does not execute is the interpreter's**: an A-line opcode
   (a library call, through `willExecute` with its frame and RTE), an instruction
   the engine declines, one that raises an exception, a fetch outside memory. So
-  `Supervisor()`, RTE, exception handlers of the program, MOVEC, the 68040 cache
-  instructions and the interrupts are the code of this chapter, unchanged.
+  `Supervisor()`, ordinary RTE, MOVEC, the 68040 cache instructions and
+  the interrupts are the code of this chapter, unchanged.
   The exception: with the FPU profile, a taken `FTRAPcc` (vector 7, format
   2 frame) or BSUN (vector 48, format 0 frame) that the engine reports is
-  entered by `engFPUException()` without running the instruction again;
-  vectors 49 to 54 from an FPU instruction stop the program.
+  entered by `engFPUException()` before `engSlice()` prefetches from the
+  stopped PC, without running the instruction again.
+  With the 1.2 delivery so are vectors 49 to 54: format 3 after a move out
+  (the PC after it, the address written), format 0 for an exception the
+  engine held from an earlier instruction (this instruction, not run).
+  Without it they stop the program. `engDeliverFPU()` builds the frame for
+  all of them as the 68040 does. `engEnterHandler()` uses the existing
+  `vectorSlot()` lookup described below. An unset vector goes to the
+  fault stub, where eligible vectors can enter `tc_TrapCode`. An odd vector
+  handler address stops the program.
+- **The Line-F step** (`engFallback()`): when the interpreter's Line-F
+  entry reaches the host, the engine's `fpu_step` can complete the
+  instruction or report an enabled arithmetic exception. The host then
+  takes the Line-F entry back.
+  The engine also completes its software FPU operations at this
+  boundary, including `FSCALE`, `FGETEXP`, `FGETMAN`, `FMOD` and `FREM`.
+  The step also completes `FETOX`, `FETOXM1`, `FTENTOX`, `FLOGN`,
+  `FLOG10` and `FLOGNP1` with the same FPCR controls as `run()`.
+  The same holds for the trigonometric, inverse and hyperbolic
+  instructions. `FSINCOS` stores cosine before sine when it writes
+  results and takes its condition codes from sine.
+  `FGETEXP` and `FGETMAN` return exact extended results without setting
+  INEX2.
+  `FMOD` and `FREM` update the FPSR quotient byte, clearing it for an
+  invalid operation or NaN propagation, as described in `ENGINE.md`.
+  `FSCALE`, `FMOD` and `FREM` leave nonzero single- and double-precision
+  denormal results normalized in the register. A finite `FSCALE` factor
+  leaves an infinite destination with a zero significand.
+  A step that reports one of vectors 49 to 54 is delivered by
+  `engDeliverFPU()` after that, through the existing handler lookup.
+  For format 0 nothing ran, so
+  `runGuestInstructions()` counts no instruction.
+  The interpreter's RTE takes a format 3 frame as a format error; inside
+  this fallback, in a domain made with the 1.2 delivery
+  (`ctx->eng_caps`), `engRTEFormat3()` notices it, the entry is taken back
+  in the same way and `engReturnFormat3()` returns from the 12-byte
+  frame. A task handler first drops the vector longword with
+  `addq.l #4,sp` so RTE sees the CPU frame at SP.
+  The fallback uses the existing `vectorSlot()` and
+  `pokeVectorSlot()` helpers to borrow and restore slot 11 for Line-F or
+  slot 14 for the format error. The writer reaches slots at VBR 0 under
+  the low-memory guard and retains the protection for the reset cells
+  and library stubs described below. A refused borrow leaves the format
+  error in place or stops the program after a Line-F step.
+  A program whose supervisor stack overlaps its vector table is not
+  supported: the temporary 8-byte frame can overwrite the Line-F or
+  format error vector before the interpreter reads it.
+  A held exception stays in the engine CPU of the task, so it survives
+  slices, interrupts, the change between slice and step, and nested
+  callbacks; a callback and a child start with none.
 - **Memory**: the engine reads and writes the containment buffer itself except
   in the ranges of its map, where it calls `M68KEmu_EngineRead()` and
   `M68KEmu_EngineWrite()`, which call `read8/read16/write8/write16` of that CPU:
@@ -402,14 +454,80 @@ clear, base 0 on a 68000 (programs may install their own table).
   switched off would answer (SysInfo reads the 68040 TT/MMU registers)
 - **LINEF**: `emulate040()` executes CINV and CPUSH as no-ops and MOVE16 as a
   16-byte copy (both the `(Ax)+,(Ay)+` and the absolute forms); other F-line
-  instructions go to the program's handler, or to the fault stub
-- Any other exception with vector 0 is pointed at `M68KEMU_FAULT_STUB`, so the
-  next instruction fetch reports it as unhandled
+  instructions go to the program's handler, or to the fault stub. The fault
+  stub is used even if an earlier emulated instruction left vector 11 pointing
+  at the return stub
+- For other exceptions, the bridge attempts to fill an unset vector slot
+  with `M68KEMU_FAULT_STUB`. The task trap dispatch below can handle or report
+  the exception at entry. Other unhandled exceptions report when the stub executes.
 
 These stub writes (`pokeVectorSlot()`) are the emulator's own: they reach a
 program's table below 0x400 while `ctx->low_guard` is set. They never touch 0–7
 or the stubs at 0x100–0x1BF; such a write is dropped and reported by
 `m68k_low_write_trap()`.
+
+### The Task's Trap Code (tc_TrapCode)
+
+When an exception reaches `M68KEMU_FAULT_STUB`, `didJumpToVector()` and the
+engine's `engEnterHandler()` can enter the running task's `tc_TrapCode`.
+The engine also resolves a zero vector to the stub. `m68k_task_shadow()`
+finds the existing Task shadow without refreshing fields or allocating.
+The handler runs in supervisor mode with the vector number pushed as a
+longword above the CPU exception frame. Eligible vectors are 2 to 9, 11,
+14 and 32 to 54. The core does not raise bus or address errors (2 and 3).
+Vectors 49 to 54 are delivered by the engine with the 1.2 delivery capability.
+Line-A (10) still dispatches thunks, and 25 to 30 are chipset autovectors.
+
+The handler must be even, and both prefetch words must fit in program
+memory outside the CIA and custom-chip pages. The bridge checks the
+supervisor SP before stacking the frame. It checks room for the delivered
+format (8 bytes for format 0, 12 for formats 2 and 3), the four-byte vector
+and the saved stub's eight-byte Line-A frame. The full span must fit in
+program memory outside the device pages and pass the program write guard. If the original SP is
+inside the task's declared stack, including a child's own stack, this
+span must stay at or above `tc_SPLower`. A program whose supervisor SP
+was already outside the declared bounds can use a private stack,
+subject to the same memory checks.
+
+When an exception going to the stub has insufficient stack space, the
+interpreter drops its frame writes and the engine skips its frame. The
+bridge reports the fault directly without stacking another Line-A frame.
+For eligible vectors other than Line-F, dispatch reports the recorded
+exception and PC when there is no usable task handler, including the
+default stub or a missing Task shadow. It reports with the CPU frame in
+place and no vector longword pushed, before the fault stub executes.
+
+While a temporary Line-F entry is pending for an engine step, the
+bridge skips task-trap dispatch so it can unwind that entry. If the
+bridge cannot borrow the vector slot after a completed step, the program
+stops.
+When the frame fits and leaves the vector slot intact, an unconsumed
+Line-F with no task handler or the default task handler reports from
+the stub with its original frame.
+This path needs room for the original Line-F frame and the stub's
+Line-A frame. Only entry to a task handler adds the vector longword.
+
+An overlapping Line-F frame can overwrite a relocated vector slot
+before the CPU reads it. If the slot becomes the faulting PC, the CPU
+retries the instruction and the next Line-F skips the stack-room check
+because the slot now holds a program vector.
+
+Preflight reads the slot through `vectorSlot()`. If a relocated zero slot
+overlaps reserved low memory, `pokeVectorSlot()` cannot restore the stub.
+The interpreter can then jump to address 0 and bypass the task handler.
+
+The root Process and new Task or Process shadows start with the fault
+stub in `tc_TrapCode`. ExecBase starts with the same address in
+`TaskTrapCode`. A handler can chain to the saved default to reach the
+fault report. The space reserved at entry covers an immediate chain.
+A handler that uses stack of its own can still push the stub's Line-A
+frame below the floor if it chains without restoring SP. Nested
+callbacks use their calling task's shadow. Input callbacks have no task
+state: an exception there fails the callback and enters no task handler.
+
+A program starts in supervisor mode. If it switches to user mode, the
+exception frame goes on the supervisor stack and the saved SR records
+user mode.
 
 ### Supervisor() Support
 
@@ -457,6 +575,10 @@ level in service. A task parked in a native `Wait()`
 runs the same chains on a nested CPU (`M68KEmu_ServiceWaitIRQs()`). ExecBase's
 `VBlankFrequency` and `PowerSupplyFrequency` read 50.
 
+If a task ends in a handler, its active shared request is acknowledged and
+the rest of its chain is skipped. Other pending requests can still be served,
+including CIA sources. A nested call drops only levels it took and still owns.
+
 No interrupt service starts while another task's engine call is out (see
 the engine section): `m68k_chipset_poll_irq()` and `m68k_chipset_wait_irq()`
 report nothing and leave the request pending, a server chain that gave up
@@ -489,6 +611,7 @@ the program's code has a `struct M68KTaskState` (`m68kemu_intern.h`,
 free slot of `tasks[M68KEMU_MAX_TASKS]`, or an `AllocMem()`ed state on
 `more_tasks`, or `ctx->orphan` when even that fails. `m68k_ts_drop()` frees the
 nested CPUs, timer requests and stash when a task is done with the program.
+It also releases any chipset interrupt levels the task still owns.
 The reply port belongs to the native task in that state and uses the
 Exec-reserved `SIGB_M68KEMU`. Guest semaphore handovers use the same bit and
 check the queued request for the grant. Native Exec semaphores use
@@ -503,9 +626,10 @@ timers and guest semaphore handovers share the bit. Guest `Signal`, `SetSignal`
 and `Wait` mask the bit at the thunk boundary.
 
 Chipset waits register under the GIL before releasing it for native `Wait()`.
-An arming change detaches and signals those waiters once. After taking the GIL
-again they serve any due IRQ and recompute the deadline. The native wait mask
-includes the private bit even when there is no timer deadline.
+An arming change or the release of an abandoned interrupt level detaches and
+signals those waiters once. After taking the GIL again they serve any due IRQ
+and recompute the deadline. The native wait mask includes the private bit even
+when there is no timer deadline.
 
 - `m68k_gil_obtain()` takes the lock and moves the task's saved Forbid()/Disable()
   nesting into `ctx->forbid/disable`; `m68k_gil_release()` saves it back. Exec
@@ -543,6 +667,11 @@ includes the private bit even when there is no timer deadline.
 
 ### Processes of the Program
 
+Before the first instruction, the native process running the program takes
+over the main Process published in `SysBase->ThisTask`. Its `pr_MsgPort` is
+registered against the running process's native port, so a direct read of
+`ThisTask` gives the program a port it can use without calling `FindTask()`.
+
 `m68k_dos_CreateNewProc` (`m68kemu_tasks.c`) reads the tag list from the
 program's memory (up to 12 tags are passed on):
 
@@ -551,6 +680,7 @@ program's memory (up to 12 tags are passed on):
   entry on its own CPU with `M68KEmu_RunTask()`, on a 68k stack from the heap
   (`NP_StackSize` rounded up to 16, at least 16384). `NP_ExitCode`/`NP_ExitData`
   run as 68k code afterwards unless the program faulted.
+  The child gives up its chipset dispatches before its exit code runs.
 - `NP_Seglist`: a seglist the program got from `LoadSeg()`. If
   `GetSegListInfo(GSLI_68KHUNK)` says it is a hunk file, `M68KEmu_LoadHunks()`
   copies it into this program's memory and it runs as above. The copy is given
@@ -602,7 +732,8 @@ program it started. `m68k_context_hold()` increments it and the library's
 `lib_OpenCnt`; `m68k_context_release()` decrements, and the last release calls
 `M68KEmu_DestroyContext()`, which closes the VBL timer, frees all CPUs and task
 states, frees the system requesters the program left open (`FreeSysRequest`,
-then their converted texts), ends file notifications, frees FIBs, pattern-match
+then their converted texts), frees the ASL requesters it left allocated
+(`m68k_asl_cleanup()`), ends file notifications, frees FIBs, pattern-match
 anchors (`MatchEnd`), releases still-held graphics pens on open screens
 (`m68k_pens_cleanup()` under `LockIBase(0)`), frees handles, BOOPSI state, the `gfx_owned` list, native
 RastPort twins and the memory buffer. The library stays open while any of them
@@ -661,6 +792,9 @@ still lands safely without signalling the old task; unpinned retired twins stay
 on `ctx->retired_twins` until `M68KEmu_DestroyContext()` frees those no longer
 named by an open `IORequest`, while twins adopted by untracked native holders
 (`Window->UserPort`, commodities objects, `WBStartup`, `SendPkt`) stay pinned.
+For a broker or sender, the bridge pins a twin only when native creation
+succeeds. A failed call leaves any existing pin in place.
+A sender with a NULL destination needs no native port.
 An open device request picks up the new twin the next time it is submitted
 (see Device I/O Path). `ctx->num_port_twins` counts the twin entries, so
 `M68KEmu_HeapFree()` walks `shadow_map[]` for them only when there are some.
@@ -671,6 +805,12 @@ A `WBStartup`
 message sent to a native program the program started is rebuilt natively with
 its lock, segment and up to 64 `WBArg`s (`deliver_wbstartup()`), and the reply
 comes back as the program's own message.
+
+For a 68k program started from Workbench, `RunHunk()` takes the `WBStartup`
+message from the caller. The emulator queues it on the running process's
+native port after binding the main Process shadow. `WaitPort()` on the port
+from `SysBase->ThisTask` sees the pending message, `GetMsg()` projects it in
+68k layout, and `ReplyMsg()` returns the original message to Workbench.
 
 The exec list functions (`Insert`, `AddHead`, `AddTail`, `Remove`, `RemHead`,
 `RemTail`, `Enqueue`, `FindName`) operate on 32-bit big-endian links in the
@@ -711,7 +851,7 @@ the program's first `OpenLibrary()` by `M68KEmu_OpenLibrary()`
    tables only
 3. one of the 17 generated libraries (`m68kemu_all_gen_libs[]`), paired with its
    manual table where one exists (intuition, graphics, gadtools, diskfont,
-   utility, icon, locale, commodities, iffparse)
+   utility, icon, locale, commodities, iffparse, asl)
 4. a native BOOPSI class library (`.class`, `.gadget`, `.image`;
    `m68k_open_class_library`)
 5. a 68k library already loaded from disk (re-opened through its own Open vector)
@@ -730,6 +870,9 @@ m68k base layout synced from the native base (`GfxBase`, `IntuitionBase`,
 `m68k_publish_base()` names the base and links it into the ExecBase
 `LibList`, `DeviceList` or `ResourceList`. Devices get a base with 16 vectors at
 `OpenDevice()`, class libraries one with 24, the BOOPSI pseudo-library one with 8.
+Each successful open copies `lib_Version` and `lib_Revision` from the native
+`io_Device` to the new or reused 68k base when both exist. If no 68k base can
+be set up, the open can still succeed with the program's `io_Device` zero.
 
 ### Guest library patches
 
@@ -764,7 +907,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 
 | Table | Library | Entries | File |
 |-------|---------|---------|------|
-| `m68kemu_thunks_exec` | exec.library | 87 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_exec` | exec.library | 89 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_dos` | dos.library | 80 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_intuition_manual` | intuition.library | 49 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_graphics_manual` | graphics.library | 44 | `m68kemu_thunks.c` |
@@ -773,6 +916,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `m68kemu_thunks_locale_manual` | locale.library | 4 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_diskfont_manual` | diskfont.library | 4 | `m68kemu_thunks.c` |
 | `m68kemu_thunks_iffparse_manual` | iffparse.library | 38 | `m68kemu_thunks.c` |
+| `m68kemu_thunks_asl_manual` | asl.library | 8 | `m68kemu_thunks.c` |
 | `m68kemu_icon_manual` | icon.library | 15 | `m68kemu_icon.c` |
 | `m68kemu_cx_manual` | commodities.library | 2 | `m68kemu_math.c` |
 | `wb_tab` | workbench.library | 15 | `m68kemu_math.c` |
@@ -783,7 +927,7 @@ Counts exclude the `{ 0, NULL }` terminators, which the dispatcher skips.
 | `boopsi_tab` | "boopsi" pseudo-library | 1 | `m68kemu_boopsi.c` |
 | `clib_plain`, `clib_layout`, `clib_nodes`, `clib_listbrowser` | class libraries | 1, 3, 5, 6 | `m68kemu_boopsi.c` |
 
-The library tables together hold 443 entries.
+The library tables together hold 453 entries.
 
 ### Handling Families
 
@@ -820,7 +964,8 @@ The library tables together hold 443 entries.
   `FindSemaphore` thunk: the program's own first, then exec's, which take
   exec's locks; `IntrList`, `TaskReady` and `TaskWait` are empty lists)
 - Tasks: `FindTask`, `Forbid`/`Permit`/`Disable`/`Enable`, `Wait`, `SetSignal`,
-  `StackSwap`, `SuperState`/`UserState`, `Supervisor`; `AddTask` returns NULL
+  `StackSwap`, `SuperState`/`UserState`, `Supervisor`, `AllocTrap`/`FreeTrap`
+  (on the task's own mask, see Missing Structs); `AddTask` returns NULL
   with a line in the log (a task of the program would need a CPU of its own);
   `RemTask` of the calling task or NULL ends that task as `Exit()` does
 - Messages: `PutMsg`, `GetMsg`, `ReplyMsg`, `WaitPort`; `AddPort` makes the
@@ -852,6 +997,12 @@ The library tables together hold 443 entries.
 - File handles, locks and seglists travel as native BPTR handles
   (`Open`, `Close`, `Read`, `Write`, `Seek`, `Lock`, `UnLock`, `CurrentDir`,
   `LoadSeg`, `UnLoadSeg`, `NewLoadSeg`, `Input`, `Output`)
+- After checking for a `LoadSeg()` or `NewLoadSeg()` record, `UnLoadSeg()`
+  leaves the image with m68kemu and logs an Information entry only for a
+  nonzero BPTR below `M68KEMU_HANDLE_BASE` with room for its four-byte
+  link in the program's memory. For other nonzero values without a record
+  or a live aligned native BPTR handle, including released or misaligned
+  handles and BPTRs outside program memory, it logs an Error entry.
 - `FileInfoBlock` translation: `Examine`, `ExNext`, `ExamineFH` keep a native FIB
   behind the program's (`ctx->fibs[16]`); `ExAll`/`ExAllEnd` with an
   `ExAllControl` shadow and per-type record sizes; `AllocDosObject(DOS_FIB)`
@@ -901,10 +1052,32 @@ The library tables together hold 443 entries.
 
 - Screens and windows: `OpenScreen`/`OpenScreenTagList`/`CloseScreen`,
   `OpenWindow`/`OpenWindowTagList`/`CloseWindow`, `ModifyIDCMP`, `MoveWindow`,
-  `SizeWindow`. A program screen opens in the Workbench screen's mode, size and
-  depth (`open_screen()`), gets a 346-byte Screen shadow with registered ViewPort
-  and RastPort, an 8-plane `sc_BitMap` with real planes in containment (writes
-  are mirrored onto the native screen by `m68k_planar_touch()`), and is noted in
+  `SizeWindow`. The bridge takes the native size and depth from the default
+  public screen when one is available. With a source mode ID other than
+  `INVALID_ID`, the bridge tries an explicit `SA_DisplayID` first, including
+  an ID on another display. Without a usable explicit ID it asks
+  `BestModeIDA()` once if both requested dimensions are positive and the
+  size differs from the public screen's. It accepts the result only if it
+  has the exact nominal size and belongs to the source display. Both choices
+  require an available mode with complete display and dimension data, support
+  for the public screen's depth, and a nominal size of 1 to 32767 per axis.
+  The bridge asks for a different mode at its nominal size and uses the public
+  screen's mode and size as fallback before opening. If Intuition refuses the
+  request, the bridge returns failure without a retry. It omits
+  `SA_DisplayID` if there is no public screen or its mode is `INVALID_ID`.
+  Intuition can adjust the requested size and depth. The bridge reads
+  `NewScreen.Font` only when the full 32-byte structure fits in program
+  memory. `SA_Font` can override it
+  or supply a font on its own. A zero `SA_Font` selects the fallback.
+  A plain 8-byte `TextAttr` and its nonempty, NUL-terminated name must fit
+  in program memory. The bridge clears `FSF_TAGGED` and tries `OpenFont()`
+  before `OpenDiskFont()`. It requests the font's registered name and holds
+  its reference through the native open, or requests `topaz.font` at size 8
+  if no font opens.
+  The screen gets a 346-byte shadow with registered ViewPort
+  and RastPort, an `sc_BitMap` with up to eight real planes sized from the
+  program request (writes are mirrored onto the native screen by
+  `m68k_planar_touch()`), and is noted in
   `IntuitionBase->ActiveScreen/FirstScreen` and `GfxBase->ActiView`. When the
   program supplies a classic planar BitMap in program memory (`SA_BitMap` or
   `CUSTOMBITMAP` with `ns_CustomBitMap`), the bridge uses the opened native
@@ -1022,6 +1195,19 @@ a gadget.
   `FindDisplayInfo`, `GetDisplayInfoData`
 - `Move`, `Draw`, `RectFill`, `ScrollRaster`, `SetAPen`, `SetBPen`, `SetDrMd`,
   `SetABPenDrMd`
+- GELS (VSprites, Bobs, AnimObs): the bridge has no native counterpart for a
+  program's GEL list, so nothing is drawn and no collision routine is called.
+  `InitGels` links the head and tail VSprites and the `GelsInfo` in the 68k
+  layout, in the program's memory, and refuses odd, overlapping or
+  out-of-memory structures, and structures below 0x400 while the low-memory
+  guard is on. It clears the first entry of the collision table when
+  `GelsInfo` points at one inside the program's memory. The other fourteen
+  calls (`AddBob`,
+  `AddVSprite`, `DoCollision`, `DrawGList`, `InitMasks`, `RemIBob`,
+  `RemVSprite`, `SetCollision`, `SortGList`, `AddAnimOb`, `Animate`,
+  `GetGBuffers`, `InitGMasks`, `FreeGBuffers`) are ignored and never reach
+  native graphics: `InitMasks` and `InitGMasks` compute no masks and
+  `GetGBuffers` returns FALSE
 
 **gadtools.library**: `CreateGadgetA`, `FreeGadgets`, `CreateContext`,
 `GT_SetGadgetAttrsA`, `GT_GetGadgetAttrsA` build native gadgets and give the
@@ -1093,6 +1279,52 @@ guest `IFFHandle` copies and their native handles, then closes leaked
 clipboard handles. `CloseClipboard()` takes only a handle from
 `OpenClipboard()`.
 
+**asl.library**: `AllocAslRequest`, `AllocFileRequest`, `AslRequest`,
+`RequestFile`, `FreeAslRequest`, `FreeFileRequest`, `AbortAslRequest`, and
+`ActivateAslRequest` back each `FileRequester`, `FontRequester`, and
+`ScreenModeRequester` with a program shadow in containment (`ctx->asl_requesters`).
+After allocation and after every request (accepted or cancelled), public numeric
+fields and `UserData` (when set by tag) are written into program memory; each
+bounded string copy (`ASL_STRING_LIMIT` 4096) keeps its existing program block and
+address when the block still holds the same text as the native
+string, and is replaced only when it differs. Multiselect `fr_ArgList` `WBArg`
+arrays (sized for the real
+`fr_NumArgs` count, preserving `NULL` `wa_Name`) and their borrowed drawer-lock
+handle (`m68k_lock_borrowed()`) are replaced only on an accepted request and
+left intact across a cancelled request; old blocks and borrowed handles are
+retired via `m68k_lock_retire()` after an accepted request (the handle stays
+when the new selection has the same native lock), at `FreeAslRequest()`, or at
+context teardown. The borrowed handle stays while another requester still
+uses the same native lock. Retirement leaves any program-owned lock handle
+intact. DOS calls such as `Examine()` accept the borrowed `wa_Lock`;
+`UnLock()` refuses it unless the program also holds the lock as its own. New
+allocations and lock borrows are staged before swapping, so an
+out-of-memory or handle-table failure returns `FALSE` with
+`ERROR_NO_FREE_STORE` while keeping previous shadow values and the bridge's
+string blocks intact; on an accepted request whose sync fails, the previous
+`fr_ArgList` is still cleared because native ASL has already released that
+requester's hold. The same retirement rule applies (on a cancelled request
+`fr_ArgList` and its borrowed lock stay intact). `m68k_to_native_asl_taglist()`
+converts ASL tags explicitly: numeric tags stay raw regardless of value,
+string tags require a NUL terminator inside program memory (unterminated ones
+are dropped), object
+tags (`Window`, `Screen`, `Locale`) resolve through shadows or handles and are
+dropped when they do not,
+`ASLFO_FrontPens`/`ASLFO_BackPens` and `ASLFO_MaxFrontPen`/`ASLFO_MaxBackPen`
+(default 32, matching native ASL) are tracked per `FontRequester` across
+`AllocAslRequest()` and later `AslRequest()` calls so any table whose effective
+count exceeds program memory is dropped (or cleared in native ASL when a later
+call raises the count), and program hook/filter tags, 68k-layout tags
+(`ASL*_TextAttr`, `ASLFO_ModeList`, `ASLSM_CustomSMList`), and host-endian
+`ASLFR_GetSort*` out-pointers are stripped. Without the program's
+hook and filter functions the requester applies only the native filters
+(patterns, icon rejection), and a shared-IDCMP window is not refreshed while it
+is open. The native `AslRequest()` call holds the bridge
+lock, so other 68k tasks of the program wait and `AbortAslRequest()` or
+`ActivateAslRequest()` from another task cannot act while the requester is open
+(as before). Only tracked requester addresses reach native ASL, and unfreed
+requesters are released by `m68k_asl_cleanup()` on context teardown.
+
 **utility.library**: the tag item functions (`FindTagItem` .. `FilterTagItems`,
 12 functions in `m68kemu_tags.c`) work directly on tag lists in the program's
 memory; `CallHookPkt` calls a 68k hook; `SDivMod32`, `UDivMod32`, `SMult64`,
@@ -1118,8 +1350,19 @@ its changes go back to the native icon on `PutDiskObject`/`PutDefDiskObject`/
 
 **commodities.library** (`m68kemu_math.c`): `CreateCxObj` and `CxBroker`
 translate `NewBroker` and the per-type arguments (`CX_FILTER`, `CX_TYPEFILTER`,
-`CX_SEND` through a port twin, `CX_SIGNAL` to the program's task, `CX_TRANSLATE`
-as a NULL translation, `CX_DEBUG`); the rest is generated.
+`CX_SEND` with a translated port or NULL, `CX_SIGNAL` to the program's task,
+`CX_TRANSLATE` as a NULL translation, `CX_DEBUG`); the rest is generated.
+A NULL sender destination goes directly to native, which skips sending
+messages for that object.
+
+Both creation thunks reserve a shared handle slot before calling native, so
+that an object native has made always has a handle. If reservation fails,
+creation returns 0 and `CxBroker` reports `CBERR_SYSERR` through the optional
+error pointer. When native returns, the thunk releases the reserved slot. On
+native failure `CxBroker` passes back the native error. On success
+`m68k_native_out()` hands the object out, in the released slot or under the
+handle its address already has, and any destination twin is pinned. The
+program lock stays held from the reservation to the returned handle.
 
 **workbench.library** (`m68kemu_math.c`): `AddAppWindowA`, `AddAppIconA`,
 `AddAppMenuItemA`, `AddAppWindowDropZoneA` return a token, the `Remove*`
@@ -1178,7 +1421,7 @@ private ones) are left out.
 | `shadow_register(ctx, m68k_addr, native, type)` | Append to `shadow_map[]`; when full, logs once which two types fill it and returns 0. |
 | `shadow_lookup(ctx, m68k_addr)` | Linear scan by m68k address, returns the native pointer or NULL. |
 | `shadow_remove(ctx, m68k_addr)` | Linear scan + swap-with-last removal. |
-| `m68k_to_native_taglist(ctx, m68k_addr)` | Convert an m68k TagItem list (8 bytes per entry, `TAG_MORE`/`TAG_SKIP`/`TAG_IGNORE` followed, at most 256 items) to a native one. Known flag and display-mode tags stay numbers; a value in the handle range maps to the native object; a value in `[M68KEMU_HEAP_BASE, mem_size)` is resolved with `m68k_to_host_or_shadow`. |
+| `m68k_to_native_taglist(ctx, m68k_addr)` | Convert an m68k TagItem list (8 bytes per entry, `TAG_MORE`/`TAG_SKIP`/`TAG_IGNORE` followed, at most 256 items) to a native one. Known flag and display-mode tags stay numbers; a value in the handle range maps to the native object; a value in `[M68KEMU_HEAP_BASE, mem_size)` is resolved with `m68k_to_host_or_shadow`. `m68k_to_native_asl_taglist()` converts ASL tag lists explicitly by tag type (numeric tags raw, NUL-checked string tags, shadow/handle object tags, stripped hook/68k-layout/`ASLFR_GetSort*` tags). |
 | `m68k_to_native_struct(ctx, name, m68k_addr)` | Reverse sync m68k→native into an `AllocMem` block of `3 × m68k_size` bytes. |
 | `m68k_task_stack(ctx, mtask, task)` | Writes `tc_SPReg/tc_SPLower/tc_SPUpper` and Process `pr_StackSize/pr_StackBase` from the task's emulated or swapped stack (keeping native `pr_StackSize` when no emulated stack exists). |
 | `m68k_screen_extras(ctx, ms, scr)` | Screen fields the generated layout leaves out, `sc_Font` as a 68k `TextAttr`, ViewPort/RastPort/ColorMap registration, an AGA-like palette for the free pens of a deep screen. |
@@ -1229,7 +1472,7 @@ UWORD num_shadows;
   and there is none. One that `m68k_process_of` makes for another native
   Process is registered together with its port, or not at all. The
   program's first Process is registered by `shadow_init_execbase`, and its
-  port on a later lookup
+  port is registered by `m68k_process_of()` before execution
 - **Lookup**: O(n) scan by m68k address (`m68k_to_host_or_shadow` does the same
   scan inline)
 - **Remove**: O(n) scan + swap-with-last; the whole entry moves, with its
@@ -1326,8 +1569,8 @@ RastPort, ColorMap, BitMap), `m68k_drawinfo_extras()` (pens, font),
 ## Shadow Struct Layouts
 
 `m68kemu_shadow_layouts.h` is generated and holds 297 layouts
-(`SHADOW_GEN_LAYOUT_COUNT`) with 3,173 field mappings; on a 64-bit target 1,295
-are `SF_PTR`, 574 `SF_LONG`, 756 `SF_WORD` and 548 `SF_BYTE`. Only the m68k
+(`SHADOW_GEN_LAYOUT_COUNT`) with 3,163 field mappings; on a 64-bit target 1,290
+are `SF_PTR`, 574 `SF_LONG`, 751 `SF_WORD` and 548 `SF_BYTE`. Only the m68k
 offsets are numbers. Each row is `SHADOW_FIELD(m68k offset, m68k size, Struct,
 member)`, and the compiler of the target fills in the native side: the offset by
 `offsetof()`, and for a 4-byte field whether the native member has 8 bytes and
@@ -1341,9 +1584,9 @@ them) thereby has the layout of the build. Format of the header comments: Name
 | Struct | m68k | Fields | Domain |
 |--------|------|--------|--------|
 | GfxBase | 552B | 102 | graphics |
-| ExecBase | 632B | 65 | exec |
+| ExecBase | 632B | 63 | exec |
 | Screen | 346B | 62 | intuition |
-| Process | 228B | 55 | exec |
+| Process | 228B | 51 | exec |
 | Preferences | 232B | 48 | intuition |
 | Locale | 168B | 42 | locale |
 | ConUnit | 296B | 42 | devices |
@@ -1351,7 +1594,7 @@ them) thereby has the layout of the build. Format of the header comments: Name
 | PrtInfo | 128B | 37 | devices |
 | PrinterData | 6842B | 31 | devices |
 | ColorTextFont | 96B | 29 | graphics |
-| Task | 92B | 27 | exec |
+| Task | 92B | 23 | exec |
 
 ### Complete List
 
@@ -1360,15 +1603,30 @@ The full list is the `shadow_gen_layouts[]` table at the end of
 
 ### Missing Structs
 
-`m68k_offsets.txt` describes 298 structs in 3,318 field lines. 3,173 of them name
-a native member and are mapped; the other 145 are not, among them the six of
+`m68k_offsets.txt` describes 298 structs in 3,318 field lines. 3,163 of them name
+a native member and are mapped. The other 155 include the six of
 **RegionRectangle**, the one struct without a layout.
 
-`tc_UserData` of Task and Process is left without a member on purpose. The field
-belongs to the task: the m68k one is the program's, and the native one of a
-process that runs 68k code is m68kemu's own pointer. With no row, no sync of a
-Task writes it. `shadow_init_execbase()` clears it in the root Process
-(`M68K_TC_USERDATA`), whose block the heap does not clear.
+The program owns `tc_TrapData`, `tc_TrapCode` and `tc_UserData` in its Task and
+Process shadows, and `TaskTrapCode` in its ExecBase. These fields have no
+layout rows. `shadow_init_execbase()` sets `TaskTrapCode` and the root
+Process's `tc_TrapCode` to the fault stub and clears the root's
+`tc_TrapData` and `tc_UserData` explicitly. `m68k_process_of()` and
+`shadow_create()` set `tc_TrapCode` when they create a Task or Process
+shadow. The native fields belong to AROS and m68kemu.
+
+`TaskTrapAlloc` in ExecBase and `tc_TrapAlloc` and `tc_TrapAble` in Task
+and Process also have no layout rows. On native tasks with `TF_ETASK`,
+the two Task fields share storage with the native `ETask *`.
+`shadow_init_execbase()` sets the 68k ExecBase and root Process masks to
+`0x8000` (trap 15 taken) and clears the root's `tc_TrapAble`. Both creation
+paths for other Task and Process shadows start with the same values.
+The manual `AllocTrap` (-342) and `FreeTrap` (-348) thunks change only the
+calling task's 68k mask. A negative allocation request takes the highest free
+trap, so a fresh Task first returns 14. Native AROS chooses the lowest free
+trap. Allocation requests of 16 or above return -1. Freeing a number outside
+0 to 15 has no effect, and freeing 15 clears its initial reservation.
+Trap dispatch does not consult the mask.
 
 ## 68k Libraries and Relocations
 
@@ -1454,8 +1712,8 @@ stay at their original guest addresses. The table is freed at context teardown.
 Device I/O lives in `m68kemu_devices.c`. The program's `IORequest` stays in its
 memory in 68k layout (its own allocation, or the one `CreateIORequest` makes
 there, of the size asked for); a native twin is kept in `ctx->ioreqs[64]`
-(`struct M68KIoMap { m68k, native, kind, pending, ownport }`). Fields are copied
-in before each call (`io_in()`: `io_Command`, `io_Flags`, and per kind
+(`struct M68KIoMap { m68k, native, kind, pending, waiting, draining, ownport, audio_owner }`).
+Fields are copied in before each call (`io_in()`: `io_Command`, `io_Flags`, and per kind
 `tr_time`, the `IOAudio` fields, or `io_Length/io_Data/io_Offset`) and out after
 it (`m68k_ioreq_out()`: `io_Error`, `io_Flags`, `io_Actual` or the time, the
 audio key and length).
@@ -1480,11 +1738,77 @@ table full) keeps the native port it has. Copied audio requests re-read the
 port in `audio_copy_reply_port()`; the request that opened `audio.device`
 keeps the one `OpenDevice` gave it.
 
+Audio `DoIO()` holds a waiting mark from submission through its own
+copy-out. Paula copy-out uses the other mark when it is available, so
+it can finish if a peer clears its own mark first. Both audio abort
+entry points can abort a pending, incomplete native operation on a
+marked copy. The mark keeps the request live through the native
+completion, and aborting a completed copy is a no-op.
+`CheckIO()` leaves native results on a marked copy for the task that
+holds the mark. Audio close leaves a marked copy bound, and keeps its
+original open while any copy still belongs to it. A later close, release
+or context teardown can collect the copy after the mark clears.
+
+A submission or release of an existing copy can poll a draining mark
+at lock depth one for up to ten one-tick delays. The caller releases the
+lock for each delay and checks both the native address and program
+address after taking the lock again. At recursive depth or while a
+waiting mark is set it refuses without polling. The poll count does not
+bound lock reacquisition, Paula queue waits or native device calls.
+`OpenDevice()` on a marked audio copy returns `IOERR_OPENFAIL` without
+polling. It also fails if the address is bound when the slot search ends.
+
+If another task holds a mark on an idle copy through the polling
+budget, or a scan of a full table with a marked copy finds no reusable
+slot, `SendIO()` and `BeginIO()` can refuse. For a valid, writable 68k
+audio request without a shadow, a refusal sets `io_Error` to
+`IOERR_UNITBUSY` if the same copy is still draining, with no waiter,
+pending work, outstanding start message or queued final reply. If the
+address is unbound, this applies when the binding was lost during the
+retry or the table is still full with a marked copy. On refusal, D0 holds
+the error when the bridge writes it, and zero otherwise. A refused quick
+`BeginIO()` completes with that error in program memory. A refused
+`SendIO()` or non-quick `BeginIO()` posts no reply, so a program that
+waits only for that message can wait indefinitely. The bridge leaves
+the fields alone if an older operation may still reply or the address
+was rebound. A refused `DoIO()` returns `IOERR_NOCMD` without changing
+`io_Error`.
+
+The refused operation has no native completion. With no mapping,
+`CheckIO()` returns zero and `WaitIO()` returns `IOERR_NOCMD`. With
+an idle mapped copy and no final native reply to remove, `WaitIO()`
+returns the program request's `io_Error` under the lock, including
+`IOERR_UNITBUSY` after a refusal. `CheckIO()` returns zero
+while the copy stays marked and can return its address when the mark
+clears. Neither reports a separate completion for the refused
+operation. If the address names live native work, these calls can
+observe that work.
+
+An original audio request is visible before its Paula attachment
+finishes, and submissions on it bypass the copy's mark checks. An
+already-dequeued native reply can be returned by a collector while
+Paula work is still in progress. The marks do not arbitrate a race
+between native `GetMsg()` and `WaitIO()` removing the same reply.
+`WaitIO()` does not pin the copy on the path that releases the lock
+to wait for or collect native work. Synchronous native waits can still block
+when their reply port cannot wake the caller. Reusing the same native
+address and program address in the same slot can pass the identity
+check. The program must keep its allocation live until
+`DeleteIORequest()` returns and serialize deletion of it.
+`DeleteIORequest()` can poll a draining copy during release. After the
+release attempt, it logs and refuses deletion if a native request is
+still bound at that address, including a replacement bound during the wait.
+
 Only devices in `known_devices[]` open: `timer.device`, `audio.device`,
 `console.device`, `input.device`, `keyboard.device`, `gameport.device`,
-`trackdisk.device`, `clipboard.device`. Anything else fails with
-`IOERR_OPENFAIL` and the log message "`<device>` is not supported for 68k
-programs yet".
+`trackdisk.device`, `clipboard.device`. `OpenDevice()` requires a 32-byte
+request header in program memory. With a valid header, an unsupported name
+fails with `IOERR_OPENFAIL` and the log message "`<device>` is not supported
+for 68k programs yet".
+
+On failure, D0 holds the error. The bridge writes only to valid, unbound
+requests. It sets `io_Error` to the same error and clears `io_Device` and
+`io_Unit` where the low-memory write guard allows.
 
 ```plain
 m68k: CreateMsgPort()                     generated thunk → MsgPort shadow
@@ -1500,10 +1824,14 @@ m68k: DoIO / WaitIO                       DoIO: reply port resolved again if idl
                                           lock released around the native call; io_out
 m68k: SendIO / BeginIO                    reply port resolved again if idle; io_in; native
                                           call; io_out at once for IOF_QUICK
-m68k: CheckIO                             io_out when done, returns the m68k request
+m68k: CheckIO                             zero if unmapped, unfinished or a marked audio copy;
+                                          otherwise returns the m68k request (io_out for
+                                          non-audio requests or pending audio results)
 m68k: AbortIO                             only for a request in flight
 m68k: GetMsg(replyport)                   a replied request is recognised (m68k_ioreq_of) and io_out run
-m68k: CloseDevice(io)                     native CloseDevice, twin and own port freed
+m68k: CloseDevice(io)                     frees the twin and any own port on close;
+                                          a marked audio request stays bound, and an original
+                                          stays open if it still has copies after the close attempt
 ```
 
 `IND_ADDHANDLER` installs a native input handler at the guest priority.
@@ -1714,7 +2042,9 @@ native member is 8 bytes wide, so on a 32-bit target no field would be one;
 
 The checked-in file is not one run of the extractor. 41 of its lines were rows
 of the header before they were lines of the file, and 143 lines name no member
-because the header never carried them; the two `tc_UserData` lines name none on
+because the header never carried them; the `tc_UserData`, `tc_TrapData`,
+`tc_TrapCode`, `tc_TrapAlloc` and `tc_TrapAble` lines of `Task` and `Process`
+and the `TaskTrapCode` and `TaskTrapAlloc` lines of `ExecBase` name none on
 purpose (see Missing Structs). New lines are merged into it; a plain
 replacement would change which fields a program sees.
 
@@ -1750,9 +2080,12 @@ keeps its `CMF_` bits, which have the same values in both headers.
 - `M68KEMU_CPU jit` or `auto` runs the program on the optional engine, with one
   line saying so and one with its counters (The Optional Engine, above).
 - `m68k_log()` sends messages about a program (unsupported function, library
-  missing, unhandled exception, shadow table full) to `log.resource`, so
-  LogDump and the log viewers show them; with tracing on they also go to the
-  debug output.
+  missing, unhandled exception, shadow table full) to `log.resource` as
+  Error entries, including refused `UnLoadSeg()` values (see dos.library
+  above). `m68k_log_info()` sends the `UnLoadSeg()` notice for a seglist
+  left in the program's memory as an Information entry. LogDump and the
+  log viewers show these entries. With call tracing on, both kinds also
+  go to the debug output.
 
 ## Test Infrastructure
 
@@ -1774,8 +2107,12 @@ production sources directly.
 | t_exec_add | test_moira_exec.cpp | `MOVEQ #10,D0; ADDI.W #32,D0; RTS` → 42 |
 | t_exec_loop | test_moira_exec.cpp | loop summing 1..10 → 55 |
 | t_exec_memory_access | test_moira_exec.cpp | `MOVE.L` store/load round trip |
+| t_fline_after_040 | test_moira_exec.cpp | an unhandled F-line after `CINVA`, with or without a `NOP`, reaches the fault stub with the correct PC in the report and frame and the correct frame vector word. A program's vector 11 handler runs and stays installed |
 | (integration) | test_hello_thunks.cpp | A-line trap → `OpenLibrary` and `PutStr` thunks → return |
 | t_decline_*, t_moveq_*, t_no_cpu_*, t_run_fails | test_engine.cpp | the engine slice with two small test engines: a program ends as without an engine, values and flags of an engine come back, no engine CPU with `auto` and with `jit`, a `run()` that fails |
+| t_fpu_rte_format3, t_fpu_step_exception*, t_fpu_run_exception* | test_engine.cpp | format 3 RTE and vector restoration, and format 0 and 3 arithmetic FPU exceptions from a Line-F step and a slice including VBR 0 |
+| task trap | regressions/run_trapcode.py, test_trapcode.cpp | `tc_TrapCode` entry and return, FPU arithmetic frames of formats 3 and 0, the default handler and the stack limits |
+| engine profile | regressions/run_engine_profile.py, test_engine_profile.c | base and 68040 FPU profile negotiation, including selection of 1.2 exception delivery and fallback when it is unavailable |
 | library loading bounds | regressions/run_library_loading_bounds.py, test_library_loading_bounds.cpp | the 68k disk library loader and its image helpers extracted from the sources, on well-formed libraries and malformed images (sizes, init tables, function tables, a Resident outside its hunk); a refused attempt gives back every block it took and no other; 27 cases |
 | hunk file loader | regressions/run_hunk_file_loader.py, test_hunk_file_loader.cpp | `M68KEmu_LoadHunksFromMemory()` and `rd32()` extracted from the sources, on well-formed and malformed hunk files; 33 cases |
 | seglist copy | regressions/run_seglist_copy.py, test_seglist_copy.cpp | `M68KEmu_LoadHunks()`, `M68KEmu_ImageHunk()` and `M68KEmu_FreeHunks()` extracted from the sources, on seglists in order and not, with the relocation list of `dos/doshunks.h`; 22 cases |
@@ -1834,6 +2171,11 @@ Messages the code prints mark the first group.
 
 Further limitations visible in the code:
 
+- A commodities broker stays registered when its program ends. The handle of
+  a deleted object stays in the table. Deleting a parent before its children
+  can leave them linked to freed storage, and deleting a port that a live
+  object still names leaves the object with a stale destination
+  (`m68kemu_math.c`).
 - `RawDoFmt` writes the formatted text (at most 1024 bytes) into the `PutChData`
   buffer and does not call the `PutChProc`.
 - `AVL_AddNode`, `AVL_RemNodeByAddress`, `AVL_FindNode` return 0;
@@ -1850,8 +2192,16 @@ Further limitations visible in the code:
   until the context ends; the native seglist is not unloaded on that path.
 - The root stack must fit above the ROM area while leaving the terminal heap
   chunk. User, interrupt, callback and child stack policies are separate.
-- A program screen opens in the Workbench screen's mode, size and depth; its
-  `sc_BitMap` has at most 8 planes.
+- A program screen opens in the mode of an explicit `SA_DisplayID`, or in a
+  mode of the default public screen's display that has exactly the requested
+  size, when the display database has one that is available and supports the
+  public screen's depth; otherwise in the public screen's mode and size. If
+  Intuition refuses the mode chosen that way the open fails: the bridge does
+  not try again in the public screen's mode. Whenever there is a default
+  public screen the native depth is that screen's, not the one the program
+  asks for. Plain `OpenScreen()`
+  reads neither `ns_ViewModes` nor the tags of an `ExtNewScreen`. The
+  screen's `sc_BitMap` has at most 8 planes.
 - `m68k_to_native_struct()` sizes the native copy as 3 × the m68k size rather
   than the real native size.
 - The hand-assigned shadow type tags 30–42 overlap the generated numbering
@@ -1862,7 +2212,39 @@ Further limitations visible in the code:
   targets need a generator that recognises 4-byte pointers.
 - No FPU without an engine that has the FPU profile: the CPU is an LC040,
   and a program without its own FPU emulator faults on F-line instructions.
-  With the profile, an instruction that would raise an enabled arithmetic
-  FP exception (vectors 49 to 54), and one the engine does not implement
-  (FSIN and the other FPSP instructions of a 68040), still is a Line-F
+  With the profile, a form the engine does not implement (a packed
+  decimal operand, the reserved FPCR precision where an instruction
+  uses it, an undefined `FMOVECR` selector) still is a Line-F
   exception, vector 11.
+  The trigonometric, inverse and hyperbolic instructions follow the
+  rounding policy of the exponential and logarithm instructions. See
+  `ENGINE.md`, section 2, for their bounds and the differences from
+  the emulated 68040 with the FPSP active.
+  Overflow in `FSCALE`, `FMOD` and `FREM` also sets INEX2. The reference
+  68040 emulation with the FPSP active did not set INEX2 in those cases.
+  For `FSCALE` below the extended exponent range or with a denormal
+  destination, the reference can omit INEX2 on underflow and truncate
+  where the engine rounds. With single or double precision, the
+  reference can leave a denormal destination scaled by zero unchanged,
+  while the engine rounds it to the FPCR precision.
+  Enabled exceptions for these five instructions follow the engine's
+  register-destination rules. No enabled exception reached the program's
+  handler in the reference run, so delivery remains unconfirmed.
+  With UNFL enabled and a tiny `FREM` result, the engine writes the
+  default result with 1.2 delivery. The reference left a different,
+  normalized value in the destination.
+  Packed decimal operands and the reserved FPCR precision also decline
+  for `FETOX`, `FETOXM1`, `FTENTOX`, `FLOGN`, `FLOG10` and `FLOGNP1`.
+  See `ENGINE.md`, section 2, for rounding limits and differences from
+  the emulated 68040 reference with the FPSP active.
+  The host delivers enabled arithmetic FP exceptions (vectors 49 to 54)
+  reported with `M68KENG_CAP_FPU_EXC` negotiated. With the FPU profile alone
+  they stay Line-F exceptions. With delivery, an arithmetic exception that
+  reaches the fault stub can enter the task's `tc_TrapCode`.
+  Still open there: there are no non-maskable traps, an out-of-range `FMOVE.L`
+  stores the saturated value and, with OPERR enabled, takes OPERR at
+  once, where behind the FPSP the reference program saw no exception
+  and 0 stored, FRESTORE never brings an exception back, an FSAVE in the
+  handler writes the engine's E1 or E3 frame, overflow also sets INEX2, a
+  trace pending at the trapping instruction is lost, and an odd PC in a
+  format 3 frame stops the program (`ENGINE.md`, sections 2 and 10).

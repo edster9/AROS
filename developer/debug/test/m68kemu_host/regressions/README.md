@@ -167,6 +167,17 @@ and the name and register checks cover the dos.library table only: the
 every function. A pass says nothing about what a thunk does with the values
 it reads.
 
+## GELS calls
+
+```sh
+make -C developer/debug/test/m68kemu_host test-gels-program
+make -C developer/debug/test/m68kemu_host test-gels-program-sanitize
+```
+
+The fixture checks what `InitGels` writes and refuses, that `GetGBuffers`
+returns FALSE, and that no GELS vector calls native graphics.
+`GELS_PROGRAM_ARGS` passes options such as `--source-root PATH`.
+
 ## Requested root-stack reservation
 
 Run from the repository root:
@@ -1658,6 +1669,29 @@ the production C functions with modeled task scheduling.
 Use `--prepare-only --build-dir /tmp/execbase-thistask` with the runner to
 generate its production includes without compiling.
 
+## Process port and startup message
+
+Run from the repository root.
+
+```sh
+make -C developer/debug/test/m68kemu_host test-process-port
+make -C developer/debug/test/m68kemu_host test-process-port-sanitize
+```
+
+The fixture checks the 68k layout and signal bits of the main and child
+Process ports and verifies that later lookups preserve a signal bit the
+program wrote. The startup case runs the initial `ThisTask` projection,
+`m68k_ts_main()` and the startup queueing block from `M68KEmu_Execute()` with
+modeled native processes and ports. It reads `ThisTask` through address 4,
+then uses the production `WaitPort`, `GetMsg` and `ReplyMsg` thunks to find
+the pending `WBStartup`, check its 68k fields and arguments, and return the
+original message. No CPU runs. On a tree that binds the port only on the
+first task lookup, the case fails at the wait for the already queued message.
+
+Use `PROCESS_PORT_ARGS="--source-root /path/to/AROS"` with either target to
+select the production source. The runner accepts `--prepare-only --build-dir`
+with a fresh directory to emit the extracted code without compiling.
+
 ## Font bridge
 
 Run from the repository root:
@@ -1818,12 +1852,21 @@ Python 3 and a C++ compiler; ASan/UBSan are optional. `PYTHON` and `CXX`
 select those tools. `CX_OBJECTS_ARGS` passes runner options such as
 `--source-root /path/to/AROS` and `--build-dir /tmp/cx-objects`.
 
-The runner takes the body of the `CreateCxObj` thunk verbatim from
-`m68kemu_math.c` and the `CX_` object types from `libraries/commodities.h`,
+The runner takes the bodies of the `CreateCxObj` and `CxBroker` thunks
+verbatim from `m68kemu_math.c`, the handle allocator from `m68kemu_runtime.c`
+and the `CX_` object types from `libraries/commodities.h`,
 and compiles them with a fixture that records what reaches the native call.
 It checks every object type: the ones passed on with their arguments, the
 ones refused because they need a 68k callback, and `CX_CUSTOM`, which is made
 without an action and keeps its ID, with one log line naming the program.
+
+It also checks the handle reserved before the native call: creation is
+refused before native is called when the table is full or cannot be
+allocated, a native failure releases the reservation and passes back the
+broker error, an address that already has a handle keeps it, and a
+destination twin is pinned only after success.
+A sender without a destination is created with NULL passed to native and
+no private port.
 
 These checks do not run commodities, the CPU or any guest code; they show
 what the thunk hands to the native function, not what a program then does
@@ -1950,6 +1993,15 @@ NP_FreeSeglist handover with an actual LoadSeg record. The fixtures use
 recording doubles for DOS and the heap. The LoadSeg runner can compare
 against the version of the PR before the review changes.
 
+The separate `test-library-loading-versions` fixture checks that
+`UnLoadSeg()` leaves an unrecorded library image in the program's memory
+and logs Information when its nonzero BPTR is below `M68KEMU_HANDLE_BASE`
+and the four-byte link fits in program memory. A nonzero value that fits
+neither this rule nor a recorded seglist or a live aligned native handle
+logs Error, as checked with a released handle and out-of-bounds BPTRs.
+The fixture checks that call tracing also writes the notice to debug output
+and that `ReplyPkt()` for a packet in the program's memory still logs Error.
+
 ## audio-open-key
 
 Run `make test-audio-open-key` or `make test-audio-open-key-sanitize` from
@@ -1959,6 +2011,14 @@ for running the same fixture against a separate baseline tree.
 The real OpenDevice bridge calls a native double that assigns an audio key
 and channel mask. The fixture checks the big-endian key returned to the
 guest and verifies that a failed open leaves the caller's key alone.
+
+Run `make test-device-base-version` in the same directory, or add `-sanitize`
+to the target. It checks version and revision on new and reused bases, and
+opens with a full library table or a NULL native `io_Device`.
+
+Run `make test-opendevice-fail-clear` there, or add `-sanitize` to the target.
+It checks request fields on success and failure, refusal of invalid requests,
+and preservation of the live request and mapping on a refused reopen.
 
 ## audio-copied-requests
 
@@ -1984,6 +2044,49 @@ thunks. A recording native device posts the embedded start Message and
 later the final reply. It checks both guest addresses, the still-pending
 write after start, ignored stale SendIO flags, the unported message type,
 and cleanup of a copy's uncollected start on owner close.
+
+## audio-paula-attach-mark
+
+Run `make test-audio-paula-attach-mark` or `make test-audio-paula-attach-mark-sanitize` from
+`developer/debug/test/m68kemu_host`.
+
+The fixture extracts the device bridge and deletion thunk. With a
+full request table, simulated Paula calls let a
+peer submit or close during quick `DoIO()` and `BeginIO()` completion.
+The fixture also exercises mark clearance and refusal, marked open,
+an abort delivered to a marked `DoIO()` waiter, eviction and rebinding,
+`WaitIO()` after a refused submission, and refusal followed by deletion
+after the reply port gains a native twin. The lock and port doubles model
+recursive depth, a queued native abort reply and a signal to the waiter.
+The fixture cannot establish native task ownership, scheduling, late
+replies or real allocator reuse. Holding freed blocks until case end
+also hides some stale reads from sanitizers.
+
+An idle copy can stay marked by another task through the polling
+budget, or a scan of a full table with a marked copy can find no
+reusable slot. For a valid, writable 68k audio request without a shadow,
+a refused `SendIO()` or `BeginIO()` sets `io_Error` to `IOERR_UNITBUSY`
+if the same copy is still draining, with no waiter, pending work,
+outstanding start message or queued final reply. If the address is
+unbound, this applies when the binding was lost during the retry or
+the table is still full with a marked copy. A refused quick `BeginIO()`
+completes with that error in program memory. A refused `SendIO()` or
+non-quick `BeginIO()` posts no reply, so waiting for that message can
+block indefinitely.
+With no mapping, `WaitIO()` returns `IOERR_NOCMD` and `CheckIO()`
+returns zero. On an idle mapped copy with no final native reply to
+remove, `WaitIO()` returns the program request's `io_Error`, including
+`IOERR_UNITBUSY` after a refusal. `CheckIO()` returns zero while the
+copy stays marked and can return its address after the mark clears.
+
+Native Paula, I/O and lock reacquisition waits have no deadline. The
+original becomes available before Paula finishes attaching it, and
+its submissions bypass the copy checks. Native collectors can race on
+the same reply, and one can return an already dequeued reply while
+Paula is working. The native `WaitIO()` path can still release the lock
+without pinning the slot, and reuse of both saved addresses can pass
+the identity check. The program must keep its allocation live until
+`DeleteIORequest()` returns and serialize deletion.
 
 ## audio-paula-dma-enable
 
@@ -2472,9 +2575,9 @@ with pthreads and Moira from `rom/m68kemu/Moira` (or `--moira-root`).
 `--build-dir PATH`.
 
 The runner compiles the production `m68kemu_moira.cpp` and `m68kemu_chipset.c`
-with the lock and the engine and chipset waits extracted from
-`m68kemu_tasks.c`, the nesting counts from `m68kemu_shadow.c` and the
-`Forbid`, `Disable`, `Enable`, `Permit` and `Cause` thunks from
+with the lock, engine and chipset waits, and task and timer cleanup extracted
+from `m68kemu_tasks.c`, the nesting counts from `m68kemu_shadow.c` and the
+`Forbid`, `Disable`, `Enable`, `Permit`, `Cause` and `Exit` thunks from
 `m68kemu_thunks.c`. Host tasks are threads, and the engine is a double that
 answers `M68KENG_ERR_STATE` to any call made while another is out, as a real
 domain does. The busy cases park a task's engine call in a Paula register
@@ -2513,12 +2616,17 @@ counts, the published task, and the ExecBase nesting bytes on return.
 Two more groups check the late attach: an integer callback, in a fresh and in a
 reused slot, returns while the audio wait is still held, and a child task
 starts at once and has the reset FPU state at its first FPU instruction. The
-reused integer slot makes no state transfers, slices or FPU steps. A final
+reused integer slot makes no state transfers, slices or FPU steps. The next
 group checks that a callback whose same-task caller has no engine CPU gets
 a fresh engine CPU with a reset bank and null frame, even in a reused slot.
 It also checks successful retries at the first FPU instruction of a child
 and of a callback, and that a callback without a same-task caller reuses
 its slot's engine CPU and imports a cleared bank.
+
+The last group checks IRQ cleanup on task-state drop and after `Exit()` in
+child AUD0 and CIA-A handlers or a nested callback. It checks cleanup before
+child exit code, peer wake-ups, later IRQs and preservation of peer and
+enclosing dispatches.
 
 ## GetScreenDrawInfo() shadow
 
@@ -2659,3 +2767,170 @@ successful close, preservation of the program's planes on close,
 coexistence with an ordinary screen without tracing that screen as a
 bitmap request, and release of the older copy when a second custom
 screen takes over.
+
+## OpenScreen() / OpenScreenTagList() font and mode requests
+
+```sh
+make -C developer/debug/test/m68kemu_host test-openscreen-request
+make -C developer/debug/test/m68kemu_host test-openscreen-request-sanitize
+```
+
+Both targets are part of `test`; `OPENSCREEN_REQUEST_ARGS` passes runner options
+such as `--source-root PATH`. The fixture extracts `newscreen_in()`,
+`open_screen()`, `screen_mode_size()`, `screen_mode_pick()`, `textattr_in()`,
+and the `OpenScreen`/`OpenScreenTagList` thunks. It checks memory and disk
+fonts, including a path whose file part differs from the registered name,
+and release after a successful or failed
+native open. It also checks a name outside program memory, fallback to
+`topaz.font` 8, and a `NewScreen` at the end of program memory with either
+the full span or one byte missing. A tag-only request can supply `SA_Font`.
+The mode cases check explicit IDs, acceptance of one exact-size
+`BestModeIDA()` result on the source display, and fallback to the default
+public screen's mode. Plain `OpenScreen()` skips the mode search at the
+public screen's size or at standard size.
+
+## ASL requester shadows
+
+```sh
+make -C developer/debug/test/m68kemu_host test-asl-requester
+make -C developer/debug/test/m68kemu_host test-asl-requester-sanitize
+```
+
+The ordinary fixture is in the host Makefile's `test` target. It uses
+Python 3 and a C99 compiler. `PYTHON` and `CC` select the tools. The
+optional sanitizer target adds ASan and UBSan without recovery.
+`ASL_REQUESTER_ARGS` accepts `--source-root /path/to/AROS` and
+`--build-dir /tmp/asl-requester`. To test the negative control, point
+`--source-root` at master without the manual ASL thunk table. When the
+manual table is present, use the runner from the same commit as the
+library sources.
+
+The fixture extracts the ASL thunk bodies selected by the manual and
+generated tables, the ASL tag translator, shadow registration, lookup and
+removal, and the context's ASL cleanup call when present. Its native ASL stub
+covers initial tags, stripped hook and 68k-layout tags, explicit numeric ASL
+tags above the program heap threshold, unterminated string tags dropped at the
+end of program memory, shadow/handle object tags, pen tables bounded across
+`AllocAslRequest()` and later `AslRequest()` calls by each FontRequester's
+effective `ASLFO_MaxFrontPen`/`ASLFO_MaxBackPen` (default 32), file and drawer
+selection, multiselect `fr_NumArgs`/`fr_ArgList` projection (counts over 64
+entries, name truncation, `NULL` `wa_Name`, `NULL` `wa_Lock`, borrowed
+drawer-lock retirement, same native lock reuse, owned-lock preservation,
+drawer-lock sharing across requesters, and passing `fr_ArgList[0].wa_Name` as
+`ASLFR_InitialFile`), repeated requests,
+cancel updating numeric fields and `UserData` while keeping unchanged string
+blocks, `fr_ArgList`, and its borrowed lock at their existing addresses, program
+UserData, both embedded font attributes, screen-mode fields, and the legacy
+file API. It checks that frees and context teardown release the owned
+allocations, that invalid requester values never reach ASL, and that long
+strings are truncated and terminated. It also checks allocation rollback on
+alloc, on cancelled-request OOM (keeping `fr_ArgList` and its borrowed lock
+intact), and at each failure step on an accepted reuse (each string, `WBArg`
+block, and full handle table), confirming previous shadow values and strings
+stay intact while `fr_NumArgs`/`fr_ArgList` are cleared and the already-freed
+drawer lock handle is retired.
+
+## Task tc_TrapCode exception dispatch
+
+Run from the repository root.
+
+```sh
+make -C developer/debug/test/m68kemu_host test-trapcode
+make -C developer/debug/test/m68kemu_host test-trapcode-sanitize
+```
+
+The ordinary target is part of `test`. It uses Python 3, a C11/C++20 compiler
+and Moira from `rom/m68kemu/Moira` (or `--moira-root`). `TRAPCODE_ARGS` passes
+runner options such as `--source-root PATH` or `--build-dir PATH`.
+
+The runner extracts the actual `shadow_fields_Task` and `shadow_fields_ExecBase`
+rows from `m68kemu_shadow_layouts.h`, the ExecBase and root Process projection
+block from `m68kemu_shadow.c`, `m68k_process_of()` / `thunk_exec_FindTask()`
+from `m68kemu_thunks.c`, and `m68k_ts_find()` / `m68k_ts()` / `m68k_ts_main()`
+/ `m68k_task_shadow()` from `m68kemu_tasks.c`, then compiles them with real
+Moira, `m68kemu_memory.c` and `m68kemu_moira.cpp`.
+
+The checks cover: `tc_TrapCode` starting at `M68KEMU_FAULT_STUB` in the root
+Process, in new child/other Task shadows, and in `ExecBase->TaskTrapCode`
+(which has no ExecBase layout row), plus `tc_TrapCode` and `tc_TrapData`
+preservation across `FindTask()`/`m68k_process_of()` refreshes on a dirty heap
+without touching the native `struct Task`; all six integer exceptions (divide by
+zero, CHK, TRAPV, TRAP #3, illegal instruction, and privilege violation from
+user mode) recording vector number, format word, stacked PC, format-2
+instruction address and `MOVE USP,An`; both supervisor recovery patterns
+(patching stacked PC + RTE and building a custom user-mode recovery frame);
+`willExecute()` special cases (skipped `MOVEC`, 68040 `CINV`, unconsumed Line-F
+after `CINV`, Line-A thunks and program-owned VBR vectors); fault fallback with
+the default stub, after restoring the saved old value, with explicit 0, or with
+invalid trap addresses; chaining from a program handler to the saved default via
+`MOVE.L old,-(SP); RTS` after division by zero in root and child Tasks, and
+`MOVEA.L old,A0; JMP (A0)` after an illegal instruction in the root Task,
+including the stack floor with and without room for the stub's frame;
+the default Line-F route at the floor with exactly enough room for both
+frames and the vector slot intact, where an installed handler still needs
+space for the vector longword;
+unsafe stack spans on initial and recurring faults, a separate private-stack
+case, device-page overlap, and lookup during the root-slot handoff; Format
+Error (vector 14) dispatch; and `FTRAPcc` (vector 7) and `BSUN` (vector 48)
+reported by a mock engine via `engEnterHandler()`. It also reports arithmetic
+FP exceptions with formats 3 and 0, checking the vector longword and CPU
+frame at task handler entry and the PC, SR and SP after `addq.l #4,sp; rte`.
+The format 3 frame fits exactly with room for an immediate chain, and one
+byte less is refused before any frame write. With the default task handler,
+dispatch reports the original arithmetic fault with the CPU frame in place
+and before pushing the vector or executing the fault stub. The mock also covers
+resuming after a completed FPU step with the low-memory guard on and a
+relocated Line-F vector that held the fault stub. The checks cover isolation between parent and child
+`M68KEmu_RunTask` CPUs, `M68KEmu_Call68k` inheritance of the caller's
+`tc_TrapCode`, and rejection on the input callback CPU (`ts == nullptr`).
+
+A handler that uses stack and chains without restoring SP can still push
+the stub's Line-A frame below the floor.
+
+An overlapping Line-F frame can overwrite a relocated vector slot before
+the CPU reads it. If the slot becomes the faulting PC, the CPU retries
+the instruction and the next Line-F skips the stack-room check because the
+slot now holds a program vector.
+
+The interpreter can still jump to zero if a relocated zero slot overlaps
+reserved low memory and `pokeVectorSlot()` cannot restore the stub.
+
+## Task trap allocation and AllocTrap/FreeTrap
+
+Run from the repository root:
+
+```sh
+make -C developer/debug/test/m68kemu_host test-trapalloc
+make -C developer/debug/test/m68kemu_host test-trapalloc-sanitize
+```
+
+The ordinary target is part of `test`. It uses Python 3 and a C99 compiler,
+with ASan/UBSan for `--sanitize`; no Moira checkout or native SDK is needed.
+`TRAPALLOC_ARGS` passes runner options such as `--source-root PATH` or
+`--build-dir PATH`.
+
+The runner extracts `shadow_fields_ExecBase`, `shadow_fields_Task` and
+`shadow_fields_Process` rows from `m68kemu_shadow_layouts.h`, the ExecBase and
+root Process setup plus `shadow_create()` from `m68kemu_shadow.c`,
+`m68k_process_of()` and shadow registry helpers from `m68kemu_thunks.c`,
+memory accessors from `m68kemu_intern.h`, and either the manual
+`AllocTrap`/`FreeTrap` thunks (`-342`, `-348`) when registered in
+`m68kemu_thunks_exec[]` or the generated thunks from `m68kemu_thunks_gen.c`.
+
+The groups check that: `ExecBase->TaskTrapAlloc` (320) and `Task`/`Process`
+`tc_TrapAlloc` (34) and `tc_TrapAble` (36) have no layout rows and start at the
+classic AmigaOS defaults (`0x8000` with `TRAP #15` reserved, `tc_TrapAble` `0`)
+on a dirty heap across `shadow_init_execbase()`, `m68k_process_of()` and
+`shadow_create()` without copying native AROS `TF_ETASK` pointer halves; program
+writes survive `FindTask()` and `shadow_create()` refreshes without modifying
+the native Task or ETask; `AllocTrap(-1)` allocates 14 down to 0 (15 traps,
+first mask `0xC000`, full mask `0xFFFF`), refuses the 16th with `-1`, and
+`FreeTrap()` restores `0x8000`; specific `AllocTrap(3)`, duplicate refusal,
+`FreeTrap(-1)`, `AllocTrap(15)` refusal on a fresh task, any negative
+`AllocTrap(-2/-100/INT32_MIN)` allocating the highest free trap, out-of-range
+`>= 16` refusals with `-1`, and explicit `FreeTrap(15)` behave cleanly; parent,
+child and plain Task shadows keep independent pools; an invalid allocation
+request creates no shadow, a stale launcher entry cannot claim the reserved
+root slot, and missing layout, OOM,
+low-memory guard and out-of-bounds shadow refusals fail safely without touching
+native Exec.

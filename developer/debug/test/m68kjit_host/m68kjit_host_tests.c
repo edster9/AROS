@@ -505,8 +505,8 @@ static void t_discovery(void)
     CHECK(M68KJit_GetEngineTable(0) == NULL);
     CHECK(M68KJit_GetEngineTable(2) == NULL);
     CHECK(ops->size_of >= M68KENG_V11_SIZE_OPS);
-    CHECK(ops->abi_major == 1 && ops->abi_minor == M68KENG_ABI_MINOR_FPU);
-    CHECK(ops->caps == (M68KENG_CAP_BASE | M68KENG_CAP_FPU));
+    CHECK(ops->abi_major == 1 && ops->abi_minor == M68KENG_ABI_MINOR_FPU_EXC);
+    CHECK(ops->caps == (M68KENG_CAP_BASE | M68KENG_CAP_FPU | M68KENG_CAP_FPU_EXC));
     if (ops->size_of >= M68KENG_V11_SIZE_OPS)
         CHECK(ops->fpu_profile == M68KENG_FPU_PROFILE_68040);
     CHECK(ops->max_block_insns == 64);
@@ -949,16 +949,22 @@ static void t_fpu_dispatch(void)
     step.size_of = M68KENG_FPU_V1_SIZE_STEP - 1;
     CHECK(ops->fpu_step(m.c, &step) == M68KENG_ERR_SIZE);
     step.size_of = sizeof(step);
-    step.extension = 0x0026; /* FSCALE FP0,FP0 requires FPSP support. */
+    step.extension = 0x5C01; /* Undefined FMOVECR selector. */
     CHECK(ops->fpu_step(m.c, &step) == M68KENG_ERR_UNSUPPORTED);
     CHECK(step.next_pc == 0xABCDEF00);
     expect_fpu(m.c, &want);
 
+    step.extension = 0x0026; /* FSCALE FP0,FP0 with prefetched command. */
+    CHECK(ops->fpu_step(m.c, &step) == M68KENG_OK);
+    CHECK(step.next_pc == step.pc + 4 && step.sr == 0x8000 && !m.h.nlog);
+    want.fpiar = step.pc;
+    expect_fpu(m.c, &want);
+
     step.extension = 0x0100;
+    step.next_pc = 0xABCDEF00;
     CHECK(ops->fpu_step(m.c, &step) == M68KENG_OK);
     CHECK(step.next_pc == step.pc + 4 && step.sr == 0x8000 && !m.h.nlog);
     CHECK(reg(m.c, M68KENG_REG_PC) == step.pc && reg(m.c, R_D(0)) == 42);
-    want.fpiar = step.pc;
     expect_fpu(m.c, &want);
     m_close(&m);
 }
@@ -1607,7 +1613,9 @@ static void t_outputs(void)
     CHECK(ops->run(m.c, 10, &xp.x) == M68KENG_OK);
     CHECK(xp.x.size_of == sizeof(xp) && xp.x.reason == M68KENG_STOP_ALINE && xp.x.retired == 2);
     CHECK(all_bytes(xp.tail, sizeof(xp.tail), 0xA5));
-    CHECK(all_bytes((const UBYTE *)&xp.x + M68KENG_V1_SIZE_EXIT, sizeof(xp.x) - M68KENG_V1_SIZE_EXIT, 0xA5));
+    /* the 1.2 members are written for a caller with room for them */
+    CHECK(xp.x.format == 0 && xp.x.ea == 0);
+    CHECK(all_bytes((const UBYTE *)&xp.x + M68KENG_V12_SIZE_EXIT, sizeof(xp.x) - M68KENG_V12_SIZE_EXIT, 0xA5));
 
     memset(&s, 0x3C, sizeof(s));
     s.size_of = M68KENG_V1_SIZE_STATS - 1;
@@ -2763,8 +2771,11 @@ static void t_div_host_read(void)
 #include "regressions/test_fpu_arith.c"
 #include "regressions/test_fpu_cond.c"
 #include "regressions/test_fpu_fmovem.c"
-#include "regressions/test_fpu_misc.c"
 #include "regressions/test_fpu_exc.c"
+#include "regressions/test_fpu_delivery.c"
+#include "regressions/test_fpu_misc.c"
+#include "regressions/test_fpu_trans.c"
+#include "regressions/test_fpu_trig.c"
 
 static void check_fmove(void)
 {
@@ -2846,7 +2857,39 @@ int main(int argc, char **argv)
         group("fpu-misc-ea", t_fpu_misc_ea);
         group("fpu-misc-exceptions", t_fpu_misc_exceptions);
         group("fpu-misc-fpsp", t_fpu_misc_fpsp);
+        group("fpu-misc-exact", t_fpu_misc_exact);
+        group("fpu-misc-delivery", t_fpu_misc_delivery);
         printf("m68kjit FPU miscellaneous operations: %u checks, %u failed\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--fpu-trans") == 0)
+    {
+        fpu_arith_vectors_path = argv[2];
+        group("fpu-trans-vectors", t_fpu_trans_vectors);
+        group("fpu-trans-special", t_fpu_trans_special);
+        group("fpu-trans-rounding", t_fpu_trans_rounding);
+        group("fpu-trans-edges", t_fpu_trans_edges);
+        group("fpu-trans-ea", t_fpu_trans_ea);
+        group("fpu-trans-denormal-ea", t_fpu_trans_denormal_ea);
+        group("fpu-trans-decline", t_fpu_trans_decline);
+        group("fpu-trans-access", t_fpu_trans_access);
+        printf("m68kjit FPU exponentials and logarithms: %u checks, %u failed\n",
+               checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--fpu-trig") == 0)
+    {
+        fpu_arith_vectors_path = argv[2];
+        group("fpu-trig-vectors", t_fpu_trig_vectors);
+        group("fpu-trig-special", t_fpu_trig_special);
+        group("fpu-trig-rounding", t_fpu_trig_rounding);
+        group("fpu-trig-edges", t_fpu_trig_edges);
+        group("fpu-trig-ea", t_fpu_trig_ea);
+        group("fpu-trig-decline", t_fpu_trig_decline);
+        group("fpu-trig-held", t_fpu_trig_held);
+        group("fpu-trig-access", t_fpu_trig_access);
+        printf("m68kjit FPU trigonometric, inverse and hyperbolic operations: "
+               "%u checks, %u failed\n", checks, failures);
         return failures ? 1 : 0;
     }
     if (argc == 2 && strcmp(argv[1], "--fpu-exc") == 0)
@@ -2854,6 +2897,18 @@ int main(int argc, char **argv)
         group("fpu-enabled-exceptions", t_fpu_exceptions);
         group("fpu-exception-access", t_fpu_exception_access);
         group("fpu-profile-declines", t_fpu_profile_declines);
+        group("fpu-delivery-caps", t_fpu_delivery_caps);
+        group("fpu-delivery-move-out", t_fpu_delivery_out);
+        group("fpu-delivery-old-exit", t_fpu_delivery_old_exit);
+        group("fpu-delivery-no-cap", t_fpu_delivery_no_cap);
+        group("fpu-delivery-short-exit", t_fpu_delivery_short_exit);
+        group("fpu-delivery-step", t_fpu_delivery_step);
+        group("fpu-delivery-held", t_fpu_delivery_held);
+        group("fpu-delivery-held-step", t_fpu_delivery_held_step);
+        group("fpu-delivery-held-owner", t_fpu_delivery_held_owner);
+        group("fpu-delivery-held-unfetched", t_fpu_delivery_held_unfetched);
+        group("fpu-delivery-held-short-exit", t_fpu_delivery_held_short_exit);
+        group("fpu-delivery-rte-fsave", t_fpu_delivery_rte_fsave);
         printf("m68kjit FPU exceptions: %u checks, %u failed\n", checks, failures);
         return failures ? 1 : 0;
     }

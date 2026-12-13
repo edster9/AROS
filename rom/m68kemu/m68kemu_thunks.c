@@ -31,6 +31,7 @@
 #include <devices/inputevent.h>
 #include <string.h>
 
+#include <proto/asl.h>
 #include <proto/intuition.h>
 #include <proto/graphics.h>
 #include <proto/cybergraphics.h>
@@ -48,6 +49,7 @@
 #include <intuition/screens.h>
 #include <intuition/imageclass.h>
 #include <intuition/intuitionbase.h>
+#include <libraries/asl.h>
 #include <graphics/displayinfo.h>
 #include "m68kemu_intern.h"
 #include "m68kemu_offsets.h"
@@ -85,6 +87,8 @@ extern const ULONG m68kemu_thunks_utility_manual_count;
 extern const ULONG m68kemu_thunks_locale_manual_count;
 extern const struct M68KThunkEntry m68kemu_thunks_cybergraphics_manual[];
 extern const ULONG m68kemu_thunks_cybergraphics_manual_count;
+extern const struct M68KThunkEntry m68kemu_thunks_asl_manual[];
+extern const ULONG m68kemu_thunks_asl_manual_count;
 extern const struct M68KThunkEntry m68kemu_datatypes_manual[];   /* RDT1, m68kemu_boopsi.c */
 extern const ULONG m68kemu_datatypes_manual_count;
 extern const struct M68KThunkEntry m68kemu_thunks_iffparse_manual[];
@@ -203,6 +207,9 @@ ULONG M68KEmu_OpenLibrary(struct M68KEmuContext *ctx, const char *name)
             } else if (strcmp(name, "iffparse.library") == 0) {
                 manual = m68kemu_thunks_iffparse_manual;
                 manual_count = m68kemu_thunks_iffparse_manual_count;
+            } else if (strcmp(name, "asl.library") == 0) {
+                manual = m68kemu_thunks_asl_manual;
+                manual_count = m68kemu_thunks_asl_manual_count;
             }
             return M68KEmu_SetupLibBase(ctx, ctx->num_libs, name,
                                         m68k_lib_vectors(manual, manual_count, m68kemu_all_gen_libs[i].thunks, m68kemu_all_gen_libs[i].count),
@@ -561,6 +568,8 @@ ULONG m68k_process_of(struct M68KEmuContext *ctx, struct Task *task)
         m68k_process_port(ctx, m68k, task);
     }
     shadow_sync(ctx, layout, m68k, task);
+    m68k_write16(ctx, m68k + M68K_TC_TRAPALLOC, M68K_DEFAULT_TRAPALLOC);
+    m68k_write32(ctx, m68k + M68K_TC_TRAPCODE, M68KEMU_FAULT_STUB);
     m68k_task_stack(ctx, m68k, task);
     m68k_process_streams(ctx, m68k, task);
     m68k_process_curdir(ctx, m68k, task);
@@ -621,6 +630,71 @@ static IPTR thunk_dos_FindCliProc_m(struct M68KEmuContext *ctx, void *cpu)
     mproc = shadow_create_by_name(ctx, "Process", proc);
     m68k_task_stack(ctx, mproc, &proc->pr_Task);
     return mproc;
+}
+
+/* Address of a writable 68k tc_TrapAlloc field, or 0 if unavailable. */
+static ULONG m68k_trapalloc_addr(struct M68KEmuContext *ctx, ULONG mtask)
+{
+    if (!m68k_in_mem(ctx, mtask, M68K_TC_TRAPALLOC + 2))
+        return 0;
+    ULONG field = mtask + M68K_TC_TRAPALLOC;
+    return m68k_write_allowed(ctx, field) ? field : 0;
+}
+
+static ULONG m68k_trapalloc_field(struct M68KEmuContext *ctx)
+{
+    struct Task *task = FindTask(NULL);
+    ULONG mtask = m68k_task_shadow(ctx, task);
+
+    /* Refreshing a shadow writes its fields, including its stack bounds. */
+    if (mtask && !m68k_trapalloc_addr(ctx, mtask))
+        return 0;
+    return m68k_trapalloc_addr(ctx, m68k_process_of(ctx, task));
+}
+
+/* -342: AllocTrap(D0=trapNum) -> D0=allocated trap (0..15) or -1.
+   The calling task's trap mask lives in its 68k shadow. */
+static IPTR thunk_exec_AllocTrap_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    LONG req = (LONG)THUNK_D(0);
+    if (req >= 16)
+        return (IPTR)(ULONG)-1;
+
+    ULONG field = m68k_trapalloc_field(ctx);
+    if (!field)
+        return (IPTR)(ULONG)-1;
+    UWORD mask = m68k_read16(ctx, field);
+    if (req < 0)
+    {
+        for (LONG bit = 15; bit >= 0; bit--)
+        {
+            UWORD m = (UWORD)(1u << bit);
+            if (!(mask & m))
+            {
+                m68k_write16(ctx, field, (UWORD)(mask | m));
+                return (IPTR)(ULONG)bit;
+            }
+        }
+        return (IPTR)(ULONG)-1;
+    }
+    if (mask & (UWORD)(1u << req))
+        return (IPTR)(ULONG)-1;
+    m68k_write16(ctx, field, (UWORD)(mask | (UWORD)(1u << req)));
+    return (IPTR)(ULONG)req;
+}
+
+/* -348: FreeTrap(D0=trapNum) */
+static IPTR thunk_exec_FreeTrap_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    LONG req = (LONG)THUNK_D(0);
+    if (req < 0 || req >= 16)
+        return 0;
+    ULONG field = m68k_trapalloc_field(ctx);
+    if (!field)
+        return 0;
+    UWORD mask = m68k_read16(ctx, field);
+    m68k_write16(ctx, field, (UWORD)(mask & (UWORD)~(1u << req)));
+    return 0;
 }
 
 /* These four Exec calls preserve all guest registers. The dispatcher puts
@@ -1113,11 +1187,17 @@ static IPTR thunk_exec_DeleteIORequest_m(struct M68KEmuContext *ctx, void *cpu)
 
     if (!io)
         return 0;
-    for (int i = 0; i < M68KEMU_MAX_IOREQS; i++)
+    for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
         if (ctx->ioreqs[i].m68k == io && ctx->ioreqs[i].native)
         {
-            if (m68k_release_audio_copy(ctx, &ctx->ioreqs[i]))
-                break;
+            m68k_release_audio_copy(ctx, &ctx->ioreqs[i]);
+            break;
+        }
+    /* Release can drop the program lock. A peer may have evicted the
+       copy or rebound the address while we waited. */
+    for (ULONG i = 0; i < M68KEMU_MAX_IOREQS; i++)
+        if (ctx->ioreqs[i].m68k == io && ctx->ioreqs[i].native)
+        {
             m68k_log(ctx, "%s: DeleteIORequest(%08lx) while device is still open: ignored",
                      ctx->program_name[0] ? ctx->program_name : "68k program",
                      (unsigned long)io);
@@ -1355,6 +1435,530 @@ static struct TagItem *tag_find(struct TagItem *t, Tag tag)
     }
     return found;
 }
+
+/* ASL requesters expose the native results through a program shadow. The
+   allocation records are private, since the program can edit its fields. */
+#define ASL_STRING_LIMIT 4096
+
+struct M68KAslString
+{
+    ULONG addr;
+    ULONG size;
+};
+
+struct M68KAslArgs
+{
+    ULONG count;
+    ULONG addr;
+    ULONG size;
+    BPTR lock;
+};
+
+struct M68KAslRequester
+{
+    struct M68KAslRequester *next;
+    const struct M68KStructLayout *layout;
+    APTR native;
+    ULONG type;
+    ULONG m68k;
+    struct M68KAslString strings[3];
+    struct M68KAslPenState pens;
+    ULONG args, args_size;
+    BPTR args_lock;
+};
+
+static void asl_drop_strings(struct M68KEmuContext *ctx, struct M68KAslRequester *req)
+{
+    for (unsigned i = 0; i < sizeof(req->strings) / sizeof(req->strings[0]); i++)
+        if (req->strings[i].addr)
+        {
+            M68KEmu_HeapFree(ctx, req->strings[i].addr, req->strings[i].size);
+            req->strings[i].addr = 0;
+            req->strings[i].size = 0;
+        }
+}
+
+static ULONG asl_string_length(CONST_STRPTR str)
+{
+    ULONG len = 0;
+
+    if (!str)
+        return 0;
+    while (len < ASL_STRING_LIMIT - 1 && str[len])
+        len++;
+    return len;
+}
+
+/* Keep the existing program block and address when the native text matches;
+   otherwise allocate a fresh copy without touching the old one yet. */
+static BOOL asl_stage_string(struct M68KEmuContext *ctx,
+                             const struct M68KAslString *old,
+                             CONST_STRPTR str,
+                             struct M68KAslString *out,
+                             BOOL *reused)
+{
+    ULONG len, addr;
+
+    out->addr = 0;
+    out->size = 0;
+    *reused = FALSE;
+    if (!str)
+        return TRUE;
+    len = asl_string_length(str);
+    if (old->addr && old->size == len + 1 &&
+        (!len || memcmp(ctx->mem + old->addr, str, len) == 0) &&
+        ctx->mem[old->addr + len] == 0)
+    {
+        *out = *old;
+        *reused = TRUE;
+        return TRUE;
+    }
+    addr = M68KEmu_HeapAlloc(ctx, len + 1, 0);
+    if (!addr)
+        return FALSE;
+    if (len)
+        memcpy(ctx->mem + addr, str, len);
+    ctx->mem[addr + len] = 0;
+    out->addr = addr;
+    out->size = len + 1;
+    return TRUE;
+}
+
+static void asl_rollback_strings(struct M68KEmuContext *ctx,
+                                 const struct M68KAslString staged[3],
+                                 const BOOL reused[3])
+{
+    for (unsigned i = 0; i < 3; i++)
+        if (staged[i].addr && !reused[i])
+            M68KEmu_HeapFree(ctx, staged[i].addr, staged[i].size);
+}
+
+static void asl_retire_args_lock(struct M68KEmuContext *ctx,
+                                 const struct M68KAslRequester *req)
+{
+    BPTR lock = req->args_lock;
+
+    if (lock == BNULL)
+        return;
+    for (const struct M68KAslRequester *other = ctx->asl_requesters; other; other = other->next)
+        if (other != req && other->args_lock == lock)
+            return;
+    m68k_lock_retire(ctx, lock);
+}
+
+static void asl_drop_args(struct M68KEmuContext *ctx, struct M68KAslRequester *req)
+{
+    if (req->type != ASL_FileRequest)
+        return;
+
+    asl_retire_args_lock(ctx, req);
+    req->args_lock = BNULL;
+    if (req->args)
+    {
+        M68KEmu_HeapFree(ctx, req->args, req->args_size);
+        req->args = 0;
+        req->args_size = 0;
+    }
+    m68k_write32(ctx, req->m68k + 32, 0);
+    m68k_write32(ctx, req->m68k + 36, 0);
+}
+
+/* Allocate and populate a new program WBArg block and borrow its drawer lock
+   without touching the requester's previous block or lock handle. */
+static BOOL asl_stage_args(struct M68KEmuContext *ctx,
+                           const struct M68KAslRequester *req,
+                           struct M68KAslArgs *out)
+{
+    const struct FileRequester *fr = req->native;
+    const struct WBArg *args = fr->fr_ArgList;
+    ULONG count, size, addr, name, lock;
+
+    out->count = 0;
+    out->addr = 0;
+    out->size = 0;
+    out->lock = BNULL;
+    if (!args || fr->fr_NumArgs <= 0)
+        return TRUE;
+
+    count = (ULONG)fr->fr_NumArgs;
+    if (count > ((ULONG)-1) / 8)
+        return FALSE;
+    /* The 68k WBArgs are followed by their strings in the same allocation. */
+    size = count * 8;
+    for (ULONG i = 0; i < count; i++)
+        if (args[i].wa_Name)
+        {
+            ULONG need = asl_string_length((CONST_STRPTR)args[i].wa_Name) + 1;
+
+            if (need > ((ULONG)-1) - size)
+                return FALSE;
+            size += need;
+        }
+    addr = M68KEmu_HeapAlloc(ctx, size, 0);
+    if (!addr)
+        return FALSE;
+    lock = m68k_lock_borrowed(ctx, args[0].wa_Lock);
+    if (!lock && args[0].wa_Lock != BNULL)
+    {
+        M68KEmu_HeapFree(ctx, addr, size);
+        return FALSE;
+    }
+
+    name = addr + count * 8;
+    for (ULONG i = 0; i < count; i++)
+    {
+        m68k_write32(ctx, addr + i * 8, args[i].wa_Lock ? lock : 0);
+        if (args[i].wa_Name)
+        {
+            ULONG len = asl_string_length((CONST_STRPTR)args[i].wa_Name);
+
+            m68k_write32(ctx, addr + i * 8 + 4, name);
+            if (len)
+                memcpy(ctx->mem + name, args[i].wa_Name, len);
+            name += len;
+            ctx->mem[name++] = 0;
+        }
+        else
+            m68k_write32(ctx, addr + i * 8 + 4, 0);
+    }
+    out->count = count;
+    out->addr = addr;
+    out->size = size;
+    out->lock = lock ? args[0].wa_Lock : BNULL;
+    return TRUE;
+}
+
+static BOOL asl_sync(struct M68KEmuContext *ctx, struct M68KAslRequester *req,
+                     struct TagItem *tags, BOOL accepted)
+{
+    ULONG m = req->m68k, userdata_off;
+    struct TagItem *userdata = tag_find(tags, ASLFR_UserData);
+    struct M68KAslString next[3] = { { 0, 0 }, { 0, 0 }, { 0, 0 } };
+    struct M68KAslArgs next_args = { 0, 0, 0, BNULL };
+    BOOL reused[3] = { FALSE, FALSE, FALSE };
+
+    /* Phase 1: allocate all changed strings and, on OK, the new WBArg block
+       and borrowed lock before touching any existing program state. */
+    switch (req->type)
+    {
+        case ASL_FileRequest:
+        {
+            const struct FileRequester *fr = req->native;
+
+            if (!asl_stage_string(ctx, &req->strings[0], fr->fr_File, &next[0], &reused[0]) ||
+                !asl_stage_string(ctx, &req->strings[1], fr->fr_Drawer, &next[1], &reused[1]) ||
+                !asl_stage_string(ctx, &req->strings[2], fr->fr_Pattern, &next[2], &reused[2]) ||
+                (accepted && !asl_stage_args(ctx, req, &next_args)))
+            {
+                asl_rollback_strings(ctx, next, reused);
+                /* Native AslRequest() already released this requester's hold
+                   on the previous drawer lock. Clear the old fr_ArgList. */
+                if (accepted)
+                    asl_drop_args(ctx, req);
+                return FALSE;
+            }
+            break;
+        }
+        case ASL_FontRequest:
+        {
+            const struct FontRequester *fo = req->native;
+
+            if (!asl_stage_string(ctx, &req->strings[0], fo->fo_Attr.ta_Name, &next[0], &reused[0]))
+            {
+                asl_rollback_strings(ctx, next, reused);
+                return FALSE;
+            }
+            if (fo->fo_TAttr.tta_Name != fo->fo_Attr.ta_Name &&
+                !asl_stage_string(ctx, &req->strings[1], fo->fo_TAttr.tta_Name, &next[1], &reused[1]))
+            {
+                asl_rollback_strings(ctx, next, reused);
+                return FALSE;
+            }
+            break;
+        }
+        case ASL_ScreenModeRequest:
+            break;
+        default:
+            return FALSE;
+    }
+
+    /* Phase 2: swap in staged strings, free replaced ones, write fields. */
+    for (unsigned i = 0; i < 3; i++)
+    {
+        if (req->strings[i].addr && !reused[i])
+            M68KEmu_HeapFree(ctx, req->strings[i].addr, req->strings[i].size);
+        req->strings[i] = next[i];
+    }
+
+    switch (req->type)
+    {
+        case ASL_FileRequest:
+        {
+            const struct FileRequester *fr = req->native;
+
+            m68k_write32(ctx, m + 4, req->strings[0].addr);
+            m68k_write32(ctx, m + 8, req->strings[1].addr);
+            m68k_write16(ctx, m + 22, fr->fr_LeftEdge);
+            m68k_write16(ctx, m + 24, fr->fr_TopEdge);
+            m68k_write16(ctx, m + 26, fr->fr_Width);
+            m68k_write16(ctx, m + 28, fr->fr_Height);
+            if (accepted)
+            {
+                if (req->args_lock != next_args.lock)
+                    asl_retire_args_lock(ctx, req);
+                if (req->args)
+                    M68KEmu_HeapFree(ctx, req->args, req->args_size);
+                req->args = next_args.addr;
+                req->args_size = next_args.size;
+                req->args_lock = next_args.lock;
+                m68k_write32(ctx, m + 32, next_args.count);
+                m68k_write32(ctx, m + 36, next_args.addr);
+            }
+            m68k_write32(ctx, m + 52, req->strings[2].addr);
+            userdata_off = 40;
+            break;
+        }
+        case ASL_FontRequest:
+        {
+            const struct FontRequester *fo = req->native;
+            ULONG name = req->strings[0].addr;
+            ULONG tname = fo->fo_TAttr.tta_Name == fo->fo_Attr.ta_Name ? name : req->strings[1].addr;
+
+            m68k_write32(ctx, m + 8, name);
+            m68k_write16(ctx, m + 12, fo->fo_Attr.ta_YSize);
+            ctx->mem[m + 14] = fo->fo_Attr.ta_Style;
+            ctx->mem[m + 15] = fo->fo_Attr.ta_Flags;
+            ctx->mem[m + 16] = fo->fo_FrontPen;
+            ctx->mem[m + 17] = fo->fo_BackPen;
+            ctx->mem[m + 18] = fo->fo_DrawMode;
+            m68k_write16(ctx, m + 24, fo->fo_LeftEdge);
+            m68k_write16(ctx, m + 26, fo->fo_TopEdge);
+            m68k_write16(ctx, m + 28, fo->fo_Width);
+            m68k_write16(ctx, m + 30, fo->fo_Height);
+            m68k_write32(ctx, m + 32, tname);
+            m68k_write16(ctx, m + 36, fo->fo_TAttr.tta_YSize);
+            ctx->mem[m + 38] = fo->fo_TAttr.tta_Style;
+            ctx->mem[m + 39] = fo->fo_TAttr.tta_Flags;
+            m68k_write32(ctx, m + 40, 0); /* native ASL leaves tta_Tags unset */
+            userdata_off = 20;
+            break;
+        }
+        case ASL_ScreenModeRequest:
+        {
+            const struct ScreenModeRequester *sm = req->native;
+
+            m68k_write32(ctx, m, sm->sm_DisplayID);
+            m68k_write32(ctx, m + 4, sm->sm_DisplayWidth);
+            m68k_write32(ctx, m + 8, sm->sm_DisplayHeight);
+            m68k_write16(ctx, m + 12, sm->sm_DisplayDepth);
+            m68k_write16(ctx, m + 14, sm->sm_OverscanType);
+            m68k_write16(ctx, m + 16, sm->sm_AutoScroll);
+            m68k_write32(ctx, m + 18, sm->sm_BitMapWidth);
+            m68k_write32(ctx, m + 22, sm->sm_BitMapHeight);
+            m68k_write16(ctx, m + 26, sm->sm_LeftEdge);
+            m68k_write16(ctx, m + 28, sm->sm_TopEdge);
+            m68k_write16(ctx, m + 30, sm->sm_Width);
+            m68k_write16(ctx, m + 32, sm->sm_Height);
+            m68k_write16(ctx, m + 34, sm->sm_InfoOpened);
+            m68k_write16(ctx, m + 36, sm->sm_InfoLeftEdge);
+            m68k_write16(ctx, m + 38, sm->sm_InfoTopEdge);
+            m68k_write16(ctx, m + 40, sm->sm_InfoWidth);
+            m68k_write16(ctx, m + 42, sm->sm_InfoHeight);
+            userdata_off = 44;
+            break;
+        }
+        default:
+            return FALSE;
+    }
+
+    /* A tag is an explicit update. Otherwise the program owns this field. */
+    if (userdata)
+        m68k_write32(ctx, m + userdata_off, (ULONG)userdata->ti_Data);
+    return TRUE;
+}
+
+static struct M68KAslRequester **asl_find(struct M68KEmuContext *ctx, ULONG addr)
+{
+    struct M68KAslRequester **link = &ctx->asl_requesters;
+
+    while (*link && (*link)->m68k != addr)
+        link = &(*link)->next;
+    return link;
+}
+
+static void asl_free(struct M68KEmuContext *ctx, struct M68KAslRequester **link)
+{
+    struct M68KAslRequester *req = *link;
+
+    *link = req->next;
+    asl_drop_args(ctx, req);
+    FreeAslRequest(req->native);
+    asl_drop_strings(ctx, req);
+    shadow_destroy(ctx, req->layout, req->m68k);
+    FreeVec(req);
+}
+
+void m68k_asl_cleanup(struct M68KEmuContext *ctx)
+{
+    while (ctx->asl_requesters)
+        asl_free(ctx, &ctx->asl_requesters);
+}
+
+static ULONG asl_alloc(struct M68KEmuContext *ctx, ULONG type, ULONG tag_addr)
+{
+    const char *name;
+    const struct M68KStructLayout *layout;
+    struct M68KAslPenState pens = { 0, 0, 32, 32 };
+    struct TagItem *tags;
+    struct M68KAslRequester *req;
+    APTR native;
+    ULONG m;
+
+    switch (type)
+    {
+        case ASL_FileRequest:       name = "FileRequester"; break;
+        case ASL_FontRequest:       name = "FontRequester"; break;
+        case ASL_ScreenModeRequest: name = "ScreenModeRequester"; break;
+        default:
+            SetIoErr(0); /* ASL rejects unknown types */
+            return 0;
+    }
+    layout = shadow_find_layout(name);
+    if (!layout)
+        return 0;
+
+    tags = m68k_to_native_asl_taglist(ctx, tag_addr,
+                                      type == ASL_FontRequest ? &pens : NULL);
+    if (tag_addr && !tags)
+    {
+        SetIoErr(ERROR_NO_FREE_STORE);
+        return 0;
+    }
+    native = AllocAslRequest(type, tags);
+    if (!native)
+    {
+        free_native_taglist(tags);
+        return 0;
+    }
+    req = AllocVec(sizeof(*req), MEMF_CLEAR);
+    m = req ? M68KEmu_HeapAlloc(ctx, layout->m68k_size, MEMF_CLEAR) : 0;
+    if (!m || !shadow_register(ctx, m, native, layout->shadow_type))
+    {
+        if (m)
+            M68KEmu_HeapFree(ctx, m, layout->m68k_size);
+        if (req)
+            FreeVec(req);
+        FreeAslRequest(native);
+        free_native_taglist(tags);
+        SetIoErr(ERROR_NO_FREE_STORE);
+        return 0;
+    }
+
+    req->next = ctx->asl_requesters;
+    req->layout = layout;
+    req->native = native;
+    req->type = type;
+    req->m68k = m;
+    req->pens = pens;
+    ctx->asl_requesters = req;
+    if (!asl_sync(ctx, req, tags, TRUE))
+    {
+        asl_free(ctx, &ctx->asl_requesters);
+        m = 0;
+    }
+    free_native_taglist(tags);
+    if (!m)
+        SetIoErr(ERROR_NO_FREE_STORE);
+    return m;
+}
+
+static BOOL asl_request(struct M68KEmuContext *ctx, ULONG addr, ULONG tag_addr)
+{
+    struct M68KAslRequester *req = *asl_find(ctx, addr);
+    struct M68KAslPenState pens;
+    struct TagItem *tags;
+    BOOL result;
+
+    if (!req)
+        return FALSE;
+    pens = req->pens;
+    tags = m68k_to_native_asl_taglist(ctx, tag_addr,
+                                      req->type == ASL_FontRequest ? &pens : NULL);
+    if (tag_addr && !tags)
+    {
+        SetIoErr(ERROR_NO_FREE_STORE);
+        return FALSE;
+    }
+    result = AslRequest(req->native, tags);
+    req->pens = pens;
+    if (!asl_sync(ctx, req, tags, result))
+    {
+        SetIoErr(ERROR_NO_FREE_STORE);
+        result = FALSE;
+    }
+    free_native_taglist(tags);
+    return result;
+}
+
+static IPTR thunk_asl_AllocFileRequest_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)cpu;
+    return asl_alloc(ctx, ASL_FileRequest, 0);
+}
+
+static IPTR thunk_asl_AllocAslRequest_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return asl_alloc(ctx, THUNK_D(0), THUNK_A(0));
+}
+
+static IPTR thunk_asl_FreeAslRequest_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KAslRequester **link = asl_find(ctx, THUNK_A(0));
+
+    if (*link)
+        asl_free(ctx, link);
+    return 0;
+}
+
+static IPTR thunk_asl_RequestFile_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return asl_request(ctx, THUNK_A(0), 0);
+}
+
+static IPTR thunk_asl_AslRequest_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    return asl_request(ctx, THUNK_A(0), THUNK_A(1));
+}
+
+static IPTR thunk_asl_AbortAslRequest_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KAslRequester *req = *asl_find(ctx, THUNK_A(0));
+
+    if (req)
+        AbortAslRequest(req->native);
+    return 0;
+}
+
+static IPTR thunk_asl_ActivateAslRequest_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    struct M68KAslRequester *req = *asl_find(ctx, THUNK_A(0));
+
+    if (req)
+        ActivateAslRequest(req->native);
+    return 0;
+}
+
+const struct M68KThunkEntry m68kemu_thunks_asl_manual[] = {
+    { 30, thunk_asl_AllocFileRequest_m },
+    { 36, thunk_asl_FreeAslRequest_m },
+    { 42, thunk_asl_RequestFile_m },
+    { 48, thunk_asl_AllocAslRequest_m },
+    { 54, thunk_asl_FreeAslRequest_m },
+    { 60, thunk_asl_AslRequest_m },
+    { 78, thunk_asl_AbortAslRequest_m },
+    { 84, thunk_asl_ActivateAslRequest_m },
+};
+const ULONG m68kemu_thunks_asl_manual_count = sizeof(m68kemu_thunks_asl_manual) / sizeof(struct M68KThunkEntry);
 
 static void classic_grow(struct M68KEmuContext *ctx, struct TagItem *tags)
 {
@@ -2601,6 +3205,8 @@ const struct M68KThunkEntry m68kemu_thunks_exec[] = {
     { 660, thunk_exec_DeleteIORequest_m },
     { 282, thunk_exec_AddTask_m },
     { 288, thunk_exec_RemTask_m },
+    { 342, thunk_exec_AllocTrap_m },
+    { 348, thunk_exec_FreeTrap_m },
     { 828, thunk_exec_NewMinList_m },
     { 0, NULL }
 };
@@ -4027,13 +4633,13 @@ static IPTR thunk_dos_LoadSeg(struct M68KEmuContext *ctx, void *cpu)
 }
 
 /* -156: UnLoadSeg(D1=seglist). A copy LoadSeg() or NewLoadSeg() made for the
-   program goes back to the program's heap by its record. A handle goes to
-   native dos, and its slot goes. Any other segList was loaded by m68kemu
-   into the program's memory: the segList of a 68k library, which its init
-   function gets in A0 and gives back from its Expunge, or the program's
-   own. Native dos would walk its hunks as a native segList and FreeMem()
-   parts of the program's memory, so it is left alone, with a line in the
-   log: the image stays in the program's memory, which is m68kemu's. */
+   program goes back to the program's heap by its record. A live handle goes
+   to native dos, and its slot goes. A BPTR below the handle range with its
+   link in the program's memory may be a 68k library's segList, passed in A0
+   to its init function and returned from Expunge, or the program's own.
+   Native dos would walk its hunks as a native segList and FreeMem() parts
+   of the program's memory, so the image stays with m68kemu. Other nonzero
+   values are refused with an Error entry. */
 static IPTR thunk_dos_UnLoadSeg(struct M68KEmuContext *ctx, void *cpu)
 {
     ULONG v = THUNK_D(1);
@@ -4047,8 +4653,13 @@ static IPTR thunk_dos_UnLoadSeg(struct M68KEmuContext *ctx, void *cpu)
     if (v < M68KEMU_HANDLE_BASE || v >= M68KEMU_HANDLE_BASE + M68KEMU_MAX_HANDLES * 4 || ((v - M68KEMU_HANDLE_BASE) & 3)
         || !(seg = m68k_bptr_in(ctx, v)))
     {
-        m68k_log(ctx, "%s: UnLoadSeg of a segList in the program's memory: left to m68kemu",
-                 ctx->program_name[0] ? ctx->program_name : "68k program");
+        /* Bound the BPTR before shifting it into a 32-bit byte address. */
+        if (v < M68KEMU_HANDLE_BASE && v <= 0x3fffffffUL && m68k_in_mem(ctx, v << 2, 4))
+            m68k_log_info(ctx, "%s: UnLoadSeg of a segList in the program's memory: left to m68kemu",
+                          ctx->program_name[0] ? ctx->program_name : "68k program");
+        else
+            m68k_log(ctx, "%s: UnLoadSeg of %08lx: not a segList the program holds",
+                     ctx->program_name[0] ? ctx->program_name : "68k program", (unsigned long)v);
         return 0;
     }
     r = UnLoadSeg(seg);
@@ -4727,6 +5338,9 @@ struct screen_req
     UWORD type;
     CONST_STRPTR title;
     ULONG bitmap;               /* the program's BitMap to open on, or 0 */
+    ULONG font;                 /* the program's TextAttr, or 0 */
+    ULONG displayid;            /* SA_DisplayID, when has_displayid */
+    BOOL has_displayid;
 };
 
 static void newscreen_in(struct M68KEmuContext *ctx, ULONG ns, struct screen_req *r)
@@ -4741,6 +5355,8 @@ static void newscreen_in(struct M68KEmuContext *ctx, ULONG ns, struct screen_req
     r->dpen   = ctx->mem[ns + M68K_NS_DETAILPEN];
     r->bpen   = ctx->mem[ns + M68K_NS_BLOCKPEN];
     r->type   = m68k_read16(ctx, ns + M68K_NS_TYPE);
+    r->font   = m68k_in_mem(ctx, ns, M68K_SIZEOF_NEWSCREEN)
+        ? m68k_read32(ctx, ns + M68K_NS_FONT) : 0;
     r->title  = m68k_title ? (CONST_STRPTR)m68k_to_host(ctx, m68k_title) : NULL;
     r->bitmap = 0;
     if ((r->type & CUSTOMBITMAP) && m68k_in_mem(ctx, ns, M68K_NS_CUSTOMBITMAP + 4))
@@ -4751,7 +5367,8 @@ static ULONG open_screen(struct M68KEmuContext *ctx, const struct screen_req *r,
 
 static IPTR thunk_intuition_OpenScreen(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct screen_req r;
+    /* no display ID: neither ns_ViewModes nor an ExtNewScreen's tags are read */
+    struct screen_req r = { 0, 0, 0, 0, 0, 0, 0, 0, NULL, 0, 0, 0, FALSE };
     ULONG ns = THUNK_A(0);
 
     if (!ns) return 0;
@@ -4763,7 +5380,8 @@ static IPTR thunk_intuition_OpenScreen(struct M68KEmuContext *ctx, void *cpu)
    override the NewScreen; those carrying 68k data are converted */
 static IPTR thunk_intuition_OpenScreenTagList(struct M68KEmuContext *ctx, void *cpu)
 {
-    struct screen_req r = { 0, 0, 0, 0, 8, 0, 1, CUSTOMSCREEN, NULL, 0 };
+    /* no size until the program gives one: open_screen has the default */
+    struct screen_req r = { 0, 0, 0, 0, 8, 0, 1, CUSTOMSCREEN, NULL, 0, 0, 0, FALSE };
     struct TagItem t[24];
     APTR owned[4] = { NULL, NULL, NULL, NULL };
     ULONG state = THUNK_A(1), ti, errp = 0, ms;
@@ -4787,6 +5405,8 @@ static IPTR thunk_intuition_OpenScreenTagList(struct M68KEmuContext *ctx, void *
         case SA_BlockPen:  r.bpen = (UBYTE)data; break;
         case SA_Type:      r.type = (UWORD)data; break;
         case SA_Title:     r.title = data ? (CONST_STRPTR)m68k_to_host(ctx, data) : NULL; break;
+        case SA_Font:      r.font = data; break;
+        case SA_DisplayID: r.displayid = data; r.has_displayid = TRUE; break;
         case SA_ErrorCode: errp = data; break;
         case SA_BackFill:
             /* a 68k hook is not supported yet: it becomes the default
@@ -4973,6 +5593,61 @@ static BOOL screen_bitmap_in(struct M68KEmuContext *ctx, ULONG ms, struct Screen
     m68k_screen_bitmap_flush(ctx);
     return TRUE;
 }
+static BOOL textattr_in(struct M68KEmuContext *ctx, ULONG m68k_ta, struct TextAttr *ta);
+
+/* The nominal size of a mode in the display database that is available and
+   can show depth; FALSE for an id the database does not have, such as a
+   classic PAL or NTSC one on a graphics card. */
+static BOOL screen_mode_size(ULONG id, ULONG depth, WORD *w, WORD *h)
+{
+    struct DisplayInfo disp;
+    struct DimensionInfo dims;
+    DisplayInfoHandle dh = (id != (ULONG)INVALID_ID) ? FindDisplayInfo(id) : NULL;
+
+    if (!dh ||
+        GetDisplayInfoData(dh, (UBYTE *)&disp, sizeof(disp), DTAG_DISP, id) < sizeof(disp) || disp.NotAvailable ||
+        GetDisplayInfoData(dh, (UBYTE *)&dims, sizeof(dims), DTAG_DIMS, id) < sizeof(dims) || dims.MaxDepth < depth)
+        return FALSE;
+    LONG lw = (LONG)dims.Nominal.MaxX - (LONG)dims.Nominal.MinX + 1;
+    LONG lh = (LONG)dims.Nominal.MaxY - (LONG)dims.Nominal.MinY + 1;
+
+    if (lw <= 0 || lh <= 0 || lw > 32767 || lh > 32767)
+        return FALSE;
+    *w = (WORD)lw;
+    *h = (WORD)lh;
+    return TRUE;
+}
+
+/* Pick the explicit mode or accept one exact-size result on the source
+   display. INVALID_ID keeps the default public screen's mode and size. */
+static ULONG screen_mode_pick(const struct screen_req *r, ULONG wbmode, ULONG depth,
+                              WORD wbw, WORD wbh, WORD *w, WORD *h)
+{
+    ULONG id;
+
+    if (r->has_displayid && screen_mode_size(r->displayid, depth, w, h))
+        return r->displayid;
+    if (r->width <= 0 || r->height <= 0 || (r->width == wbw && r->height == wbh))
+        return (ULONG)INVALID_ID;
+    {
+        struct TagItem bid[] =
+        {
+            { BIDTAG_SourceID,      (IPTR)wbmode },
+            { BIDTAG_NominalWidth,  (IPTR)r->width },
+            { BIDTAG_NominalHeight, (IPTR)r->height },
+            { BIDTAG_DesiredWidth,  (IPTR)r->width },
+            { BIDTAG_DesiredHeight, (IPTR)r->height },
+            { BIDTAG_Depth,         (IPTR)depth },
+            { TAG_DONE,             0 }
+        };
+        id = BestModeIDA(bid);
+    }
+    /* Accept the returned mode only at that size and on the source display. */
+    if (id == (ULONG)INVALID_ID || (id & 0xFFFF0000) != (wbmode & 0xFFFF0000) ||
+        !screen_mode_size(id, depth, w, h) || *w != r->width || *h != r->height)
+        return (ULONG)INVALID_ID;
+    return id;
+}
 
 static ULONG open_screen(struct M68KEmuContext *ctx, const struct screen_req *r, struct TagItem *more)
 {
@@ -4985,11 +5660,7 @@ static ULONG open_screen(struct M68KEmuContext *ctx, const struct screen_req *r,
     if (height <= 0) height = 480;
     if (depth <= 0) depth = 8;
 
-    /* An Amiga-sized request (640x200/256, 2-4 planes) has no mode on a PC
-       card; ask for the nearest real one and let the program's own size be
-       a clip of it, as a Workbench-size screen would be. */
-    /* The VESA driver has one mode, the one the Workbench runs in: open the
-       program's screen in that mode and size, or the display cannot show it. */
+    /* Keep program plane sizes separate from the native screen request. */
     ULONG modeid = (ULONG)INVALID_ID;
     WORD  swidth = width < 640 ? 640 : width, sheight = height < 480 ? 480 : height, sdepth = depth < 8 ? 8 : depth;
     {
@@ -5003,23 +5674,47 @@ static ULONG open_screen(struct M68KEmuContext *ctx, const struct screen_req *r,
             UnlockPubScreen(NULL, wb);
         }
     }
+    /* Request a different mode at its nominal size. Keep the public screen's
+       depth, and keep its size when requesting its own mode. */
+    if (modeid != (ULONG)INVALID_ID)
+    {
+        WORD mw = 0, mh = 0;
+        ULONG pick = screen_mode_pick(r, modeid, (ULONG)sdepth, swidth, sheight, &mw, &mh);
+
+        if (pick != (ULONG)INVALID_ID && pick != modeid)
+        {
+            modeid = pick; swidth = mw; sheight = mh;
+        }
+    }
     static struct TextAttr topaz8 = { (STRPTR)"topaz.font", 8, FS_NORMAL, FPF_ROMFONT | FPF_DESIGNED };
+    /* The program's font when there is one to open, as Intuition opens it
+       again for the screen; else topaz 8 */
+    struct TextAttr pta;
+    struct TextFont *pfont = NULL;
+    if (r->font && textattr_in(ctx, r->font, &pta) && !(pfont = OpenFont(&pta)))
+        pfont = OpenDiskFont(&pta);
+    /* Intuition reopens the font by its registered name while we hold it. */
+    if (pfont)
+        pta.ta_Name = (STRPTR)pfont->tf_Message.mn_Node.ln_Name;
     struct Screen *scr = OpenScreenTags(NULL,
         SA_Left, (IPTR)left, SA_Top, (IPTR)top,
         SA_Width, (IPTR)swidth, SA_Height, (IPTR)sheight,
         SA_Depth, (IPTR)sdepth,
-        SA_Font, (IPTR)&topaz8,
+        SA_Font, (IPTR)(pfont ? &pta : &topaz8),
         SA_DetailPen, (IPTR)dpen, SA_BlockPen, (IPTR)bpen,
         SA_Title, (IPTR)title,
         SA_Type, (IPTR)(type & 0x000F),
         SA_ShowTitle, TRUE,
         (modeid != (ULONG)INVALID_ID) ? SA_DisplayID : TAG_IGNORE, (IPTR)modeid,
         more ? TAG_MORE : TAG_DONE, (IPTR)more);
+    BOOL own_font = pfont != NULL;
+    if (pfont)
+        CloseFont(pfont);
 
     if (ctx->trace_calls)
-        bug("[m68kemu] OpenScreen %dx%dx%d requested -> mode %08lx, screen %p %dx%d\n",
+        bug("[m68kemu] OpenScreen %dx%dx%d requested -> mode %08lx, screen %p %dx%d, %s font\n",
             (int)width, (int)height, (int)depth, (unsigned long)modeid, scr,
-            scr ? (int)scr->Width : 0, scr ? (int)scr->Height : 0);
+            scr ? (int)scr->Width : 0, scr ? (int)scr->Height : 0, own_font ? "its own" : "topaz 8");
     if (!scr) return 0;
 
     /* Paint the whole screen once: the display driver pushes damaged regions
@@ -11451,12 +12146,87 @@ static IPTR thunk_gfx_QBSBlit(struct M68KEmuContext *ctx, void *cpu)
     return THUNK_D(0);
 }
 
+/* -120: InitGels(A0=head, A1=tail, A2=GelsInfo) */
+static IPTR thunk_gfx_InitGels_m(struct M68KEmuContext *ctx, void *cpu)
+{
+    enum { vsprite_size = 60, gelsinfo_size = 38 };
+    ULONG head = THUNK_A(0), tail = THUNK_A(1), info = THUNK_A(2);
+    ULONG collision;
+
+    if (((head | tail | info) & 1) ||
+        !m68k_in_mem(ctx, head, vsprite_size) ||
+        !m68k_in_mem(ctx, tail, vsprite_size) ||
+        !m68k_in_mem(ctx, info, gelsinfo_size))
+        return 0;
+
+    if ((head < tail + vsprite_size && tail < head + vsprite_size) ||
+        (head < info + gelsinfo_size && info < head + vsprite_size) ||
+        (tail < info + gelsinfo_size && info < tail + vsprite_size))
+        return 0;
+
+    /* Reject protected low addresses up front to avoid partial writes. */
+    if (ctx->low_guard && (head < 0x400 || tail < 0x400 || info < 0x400))
+        return 0;
+
+    collision = m68k_read32(ctx, info + 18);
+
+    /* 68k VSprite: next, previous, draw path, clear path, old and new Y/X. */
+    m68k_write32(ctx, head, tail);
+    m68k_write32(ctx, head + 4, 0);
+    m68k_write32(ctx, head + 8, 0);
+    m68k_write32(ctx, head + 12, tail);
+    m68k_write16(ctx, head + 16, 0x8000);
+    m68k_write16(ctx, head + 18, 0x8000);
+    m68k_write16(ctx, head + 22, 0x8000);
+    m68k_write16(ctx, head + 24, 0x8000);
+
+    m68k_write32(ctx, tail, 0);
+    m68k_write32(ctx, tail + 4, head);
+    m68k_write32(ctx, tail + 8, 0);
+    m68k_write16(ctx, tail + 16, 0x7fff);
+    m68k_write16(ctx, tail + 18, 0x7fff);
+    m68k_write16(ctx, tail + 22, 0x7fff);
+    m68k_write16(ctx, tail + 24, 0x7fff);
+
+    m68k_write32(ctx, info + 2, head);
+    m68k_write32(ctx, info + 6, tail);
+    if (!(collision & 1) && m68k_in_mem(ctx, collision, 4) &&
+        (!ctx->low_guard || collision >= 0x400))
+        m68k_write32(ctx, collision, 0);
+
+    return 0;
+}
+
+/* 68k GELS lists have no native bridge, so nothing is drawn. Keep native
+   graphics from reading the 68k bytes as its own structures. */
+static IPTR thunk_gfx_GelsNoOp(struct M68KEmuContext *ctx, void *cpu)
+{
+    (void)ctx;
+    (void)cpu;
+    return FALSE; /* GetGBuffers result. */
+}
+
 const struct M68KThunkEntry m68kemu_thunks_graphics_manual[] = {
     { 228, thunk_gfx_WaitBlit },
     { 276, thunk_gfx_QBlit },
     { 294, thunk_gfx_QBSBlit },
     { 456, thunk_gfx_OwnBlitter },
     { 462, thunk_gfx_DisownBlitter },
+    { 96,  thunk_gfx_GelsNoOp }, /* AddBob */
+    { 102, thunk_gfx_GelsNoOp }, /* AddVSprite */
+    { 108, thunk_gfx_GelsNoOp }, /* DoCollision */
+    { 114, thunk_gfx_GelsNoOp }, /* DrawGList */
+    { 120, thunk_gfx_InitGels_m },
+    { 126, thunk_gfx_GelsNoOp }, /* InitMasks */
+    { 132, thunk_gfx_GelsNoOp }, /* RemIBob */
+    { 138, thunk_gfx_GelsNoOp }, /* RemVSprite */
+    { 144, thunk_gfx_GelsNoOp }, /* SetCollision */
+    { 150, thunk_gfx_GelsNoOp }, /* SortGList */
+    { 156, thunk_gfx_GelsNoOp }, /* AddAnimOb */
+    { 162, thunk_gfx_GelsNoOp }, /* Animate */
+    { 168, thunk_gfx_GelsNoOp }, /* GetGBuffers */
+    { 174, thunk_gfx_GelsNoOp }, /* InitGMasks */
+    { 600, thunk_gfx_GelsNoOp }, /* FreeGBuffers */
     { 270, thunk_gfx_WaitTOF_m },
     { 30, thunk_gfx_BltBitMap_m },
     { 678, thunk_gfx_BitMapScale_m },

@@ -885,6 +885,30 @@ test-gfxbase-defaultfont-sanitize:
 
 .PHONY: test-gfxbase-defaultfont test-gfxbase-defaultfont-sanitize
 
+# Device base lib_Version/lib_Revision populated from native io_Device.
+DEVICE_BASE_VERSION_ARGS ?=
+test: test-device-base-version test-device-base-version-sanitize
+
+test-device-base-version:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_device_base_version.py" --cc "$(CC)" $(DEVICE_BASE_VERSION_ARGS)
+
+test-device-base-version-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_device_base_version.py" --cc "$(CC)" --sanitize $(DEVICE_BASE_VERSION_ARGS)
+
+.PHONY: test-device-base-version test-device-base-version-sanitize
+
+# OpenDevice() clears io_Device and io_Unit on refused or failed open.
+OPENDEVICE_FAIL_CLEAR_ARGS ?=
+test: test-opendevice-fail-clear test-opendevice-fail-clear-sanitize
+
+test-opendevice-fail-clear:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_opendevice_fail_clear.py" --cc "$(CC)" $(OPENDEVICE_FAIL_CLEAR_ARGS)
+
+test-opendevice-fail-clear-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_opendevice_fail_clear.py" --cc "$(CC)" --sanitize $(OPENDEVICE_FAIL_CLEAR_ARGS)
+
+.PHONY: test-opendevice-fail-clear test-opendevice-fail-clear-sanitize
+
 # Guest DrawInfo from GetScreenDrawInfo(): its resolution and flags.
 DRAWINFO_SHADOW_ARGS ?=
 test: test-drawinfo-shadow test-drawinfo-shadow-sanitize
@@ -932,6 +956,30 @@ test-rastport-fields-in-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_rastport_fields_in.py" --cc "$(CC)" --sanitize $(RASTPORT_FIELDS_IN_ARGS)
 
 .PHONY: test-rastport-fields-in test-rastport-fields-in-sanitize
+
+# The mode and font a 68k program's OpenScreen asks for.
+OPENSCREEN_REQUEST_ARGS ?=
+test: test-openscreen-request test-openscreen-request-sanitize
+
+test-openscreen-request:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_openscreen_request.py" --cc "$(CC)" $(OPENSCREEN_REQUEST_ARGS)
+
+test-openscreen-request-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_openscreen_request.py" --cc "$(CC)" --sanitize $(OPENSCREEN_REQUEST_ARGS)
+
+.PHONY: test-openscreen-request test-openscreen-request-sanitize
+
+# ASL requester shadows: ordinary fixture in test, sanitizer optional.
+ASL_REQUESTER_ARGS ?=
+test: test-asl-requester
+
+test-asl-requester:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_asl_requester.py" --cc "$(CC)" $(ASL_REQUESTER_ARGS)
+
+test-asl-requester-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_asl_requester.py" --cc "$(CC)" --sanitize $(ASL_REQUESTER_ARGS)
+
+.PHONY: test-asl-requester test-asl-requester-sanitize
 
 # Focused audio-open-key regression.
 test: test-audio-open-key
@@ -1466,3 +1514,51 @@ test-screen-custom-bitmap-sanitize:
 	$(PYTHON) "$(TEST_DIR)/regressions/run_screen_custom_bitmap.py" --cc "$(CC)" --sanitize $(SCREEN_CUSTOM_BITMAP_ARGS)
 
 .PHONY: test-screen-custom-bitmap test-screen-custom-bitmap-sanitize
+
+# GELS calls from a 68k program: run the ordinary and sanitized fixtures in test.
+GELS_PROGRAM_ARGS ?=
+test: test-gels-program test-gels-program-sanitize
+
+test-gels-program:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gels_program.py" --cc "$(CC)" $(GELS_PROGRAM_ARGS)
+
+test-gels-program-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_gels_program.py" --cc "$(CC)" --sanitize $(GELS_PROGRAM_ARGS)
+
+.PHONY: test-gels-program test-gels-program-sanitize
+
+# An audio request stays marked while Paula attaches.
+AUDIO_PAULA_ATTACH_MARK_ARGS ?=
+test: test-audio-paula-attach-mark
+
+test-audio-paula-attach-mark:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_paula_attach_mark.py" --cc "$(CC)" $(AUDIO_PAULA_ATTACH_MARK_ARGS)
+
+test-audio-paula-attach-mark-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_audio_paula_attach_mark.py" --cc "$(CC)" --sanitize $(AUDIO_PAULA_ATTACH_MARK_ARGS)
+
+.PHONY: test-audio-paula-attach-mark test-audio-paula-attach-mark-sanitize
+
+# Task trap fields and tc_TrapCode exception dispatch.
+TRAPCODE_ARGS ?=
+test: test-trapcode
+
+test-trapcode:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_trapcode.py" --cc "$(CC)" --cxx "$(CXX)" $(TRAPCODE_ARGS)
+
+test-trapcode-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_trapcode.py" --cc "$(CC)" --cxx "$(CXX)" --sanitize $(TRAPCODE_ARGS)
+
+.PHONY: test-trapcode test-trapcode-sanitize
+
+# Task trap allocation and the Exec AllocTrap/FreeTrap thunks.
+TRAPALLOC_ARGS ?=
+test: test-trapalloc
+
+test-trapalloc:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_trapalloc.py" --cc "$(CC)" $(TRAPALLOC_ARGS)
+
+test-trapalloc-sanitize:
+	$(PYTHON) "$(TEST_DIR)/regressions/run_trapalloc.py" --cc "$(CC)" --sanitize $(TRAPALLOC_ARGS)
+
+.PHONY: test-trapalloc test-trapalloc-sanitize

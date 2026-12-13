@@ -37,7 +37,9 @@ typedef bool BOOL;
 #define PA_SIGNAL 0
 #define PA_IGNORE 2
 
-struct Device { int unused; };
+#define M68K_LIB_VERSION 20
+#define M68K_LIB_REVISION 22
+struct Device { struct { UWORD lib_Version, lib_Revision; } dd_Library; };
 struct Unit { int unused; };
 
 struct Task
@@ -113,6 +115,7 @@ struct M68KHeapRegion
 struct M68KEmuContext
 {
     UBYTE *mem;
+    struct { ULONG depth; } gil;
     ULONG mem_size;
     ULONG heap_start, heap_end;
     struct M68KHeapRegion rgn[2];
@@ -342,6 +345,10 @@ static struct IORequest *CheckIO(struct IORequest *io)
 {
     return io->io_Message.mn_Node.ln_Type == NT_MESSAGE ? NULL : io;
 }
+
+/* io_submit_map() can wait for another task's mark on an audio copy */
+static void m68k_gil_release(struct M68KEmuContext *ctx) { (void)ctx; }
+static void m68k_gil_obtain(struct M68KEmuContext *ctx) { (void)ctx; }
 
 static void Delay(ULONG ticks)
 {
