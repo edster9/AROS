@@ -90,7 +90,12 @@ the whole machine) with `make test-aros`.
 The kernel self-tests pass; DOS boots to a shell on the serial port (`core-shell`) or, with the display driver
 for Iris, to its boot console in a window on the screen (`core`). With an SD card in the slot, AROS boots from it
 (`sdspi.device`), loads its commands and libraries from it and runs its Startup-Sequence; you type into its
-window on Ida's keyboard and move the pointer with Ida's mouse. Next: the Workbench.
+window on Ida's keyboard and move the pointer with Ida's mouse. **The Workbench** (December 13): AROS's whole
+system (`workbench-complete`, `compiler-posixc`, `compiler-stdcio`) on its own card boots to Wanderer's desktop at
+960 x 540 in 256 colours; drawers open, windows drag. Without the theme for now: AROS's themed decorations are
+true-colour only, and Intuition doesn't fall back to its plain look on an 8-bit screen (the screen fails to open).
+Next: the SDRAM as chip RAM (32 MB), for 16- and 32-bit screens.
 
-Changes outside this directory: a `mirage2000` case in `configure.in` and `configure`, and `ACTION_COPY_DIR` in
-`arch/all-native/econsole` (needed to boot to the shell from `ECON:`; useful to any port that does).
+Changes outside this directory: a `mirage2000` case in `configure.in` and `configure`; `ACTION_COPY_DIR` in
+`arch/all-native/econsole` (needed to boot to the shell from `ECON:`; useful to any port that does; merged
+upstream as #2706); and Ruler.mcc's tags named before `DoSuperMethod()` (it didn't compile where that's a macro).
