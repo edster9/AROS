@@ -43,6 +43,7 @@
 #define IRIS_ENABLE         (1UL << 0)
 #define IRIS_DEPTH_8        (3UL << 4)
 #define IRIS_DEPTH_16       (4UL << 4)
+#define IRIS_DEPTH_32       (5UL << 4)    /* 0x00RRGGBB; at most 1024 pixels a line (Day 5) */
 
 #define IRIS_WIDTH          1920            /* the picture Iris always sends */
 #define IRIS_HEIGHT         1080

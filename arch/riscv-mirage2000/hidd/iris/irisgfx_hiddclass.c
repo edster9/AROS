@@ -83,6 +83,26 @@ OOP_Object *IrisGfx__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New *m
         { TAG_DONE,                   0                           }
     };
 
+    /* 0x00RRGGBB as a little-endian word (bytes B, G, R, 0): AROS's BGR032 */
+    struct TagItem pftags_32bpp[] =
+    {
+        { aHidd_PixFmt_RedShift,      8                           },
+        { aHidd_PixFmt_GreenShift,    16                          },
+        { aHidd_PixFmt_BlueShift,     24                          },
+        { aHidd_PixFmt_AlphaShift,    0                           },
+        { aHidd_PixFmt_RedMask,       0x00FF0000                  },
+        { aHidd_PixFmt_GreenMask,     0x0000FF00                  },
+        { aHidd_PixFmt_BlueMask,      0x000000FF                  },
+        { aHidd_PixFmt_AlphaMask,     0x00000000                  },
+        { aHidd_PixFmt_ColorModel,    vHidd_ColorModel_TrueColor  },
+        { aHidd_PixFmt_Depth,         24                          },
+        { aHidd_PixFmt_BytesPerPixel, 4                           },
+        { aHidd_PixFmt_BitsPerPixel,  32                          },
+        { aHidd_PixFmt_StdPixFmt,     vHidd_StdPixFmt_BGR032      },
+        { aHidd_PixFmt_BitMapType,    vHidd_BitMapType_Chunky     },
+        { TAG_DONE,                   0                           }
+    };
+
     /* One byte a pixel, through the palette */
     struct TagItem pftags_8bpp[] =
     {
@@ -109,6 +129,7 @@ OOP_Object *IrisGfx__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New *m
     {
         { aHidd_DMEnum_PixFmtTags, (IPTR)pftags_8bpp  },
         { aHidd_DMEnum_PixFmtTags, (IPTR)pftags_16bpp },
+        { aHidd_DMEnum_PixFmtTags, (IPTR)pftags_32bpp },
         { TAG_MORE,                (IPTR)syncs        },
         { TAG_DONE,                0                  }
     };
@@ -221,7 +242,7 @@ VOID IrisGfxDisplay__Hidd_Display__NominalDimensions(OOP_Class *cl, OOP_Object *
     if (msg->height)
         *msg->height = IRIS_HEIGHT / 2;
     if (msg->depth)
-        *msg->depth = 16;               /* the Workbench in 65,536 colours (Day 5: 32 MB of chip RAM) */
+        *msg->depth = 24;               /* the Workbench in 16.7 million colours (Day 5: 32 MB of chip RAM) */
 }
 
 /* ---------------------------------------------------------------- */

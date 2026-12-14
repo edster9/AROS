@@ -76,7 +76,8 @@ void IrisShowBitMap(struct IrisGfx_staticdata *xsd, struct IrisGfxBitMapData *da
     iris_write(IRIS_POS, (ULONG)(posy * data->scaley) << 16 | (ULONG)(posx * data->scalex));
     iris_write(IRIS_SCALE, (ULONG)data->scaley << 16 | data->scalex);
     iris_write(IRIS_BORDER, 0x000000);
-    iris_write(IRIS_CONTROL, IRIS_ENABLE | (data->bytesperpix == 2 ? IRIS_DEPTH_16 : IRIS_DEPTH_8));
+    iris_write(IRIS_CONTROL, IRIS_ENABLE | (data->bytesperpix == 4 ? IRIS_DEPTH_32 :
+                                            data->bytesperpix == 2 ? IRIS_DEPTH_16 : IRIS_DEPTH_8));
 
     /* The pointer takes the screen's scale: as big as its pixels */
     xsd->scalex = data->scalex;
@@ -135,7 +136,7 @@ OOP_Object *IrisGfxBM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New 
             OOP_GetAttr(pf, aHidd_PixFmt_ColorModel, &model);
         }
         if (!dmenum || !HIDD_DMEnum_GetMode(dmenum, modeid, &sync, &spf) || !sync ||
-            (bpp != 1 && bpp != 2) || (bpr & 3))
+            (bpp != 1 && bpp != 2 && bpp != 4) || (bpr & 3))
         {
             D(bug("[IrisGfx] bitmap: no usable mode (modeid 0x%lx, %lu bytes a pixel)\n", modeid, bpp));
             goto fail;
@@ -144,6 +145,11 @@ OOP_Object *IrisGfxBM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New 
         OOP_GetAttr(sync, aHidd_Sync_VDisp, &vdisp);
         if (!hdisp || !vdisp)
             goto fail;
+        if (bpp == 4 && hdisp > 1024)       /* Iris's line buffer: 1024 words */
+        {
+            bug("[IrisGfx] a %u-pixel-wide screen at 32 bits: Iris shows at most 1024\n", (unsigned)hdisp);
+            goto fail;
+        }
 
         data->width       = width;
         data->height      = height;
