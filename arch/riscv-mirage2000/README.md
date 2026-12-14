@@ -96,6 +96,6 @@ system (`workbench-complete`, `compiler-posixc`, `compiler-stdcio`) on its own c
 true-colour only, and Intuition doesn't fall back to its plain look on an 8-bit screen (the screen fails to open).
 Next: the SDRAM as chip RAM (32 MB), for 16- and 32-bit screens.
 
-Changes outside this directory: a `mirage2000` case in `configure.in` and `configure`; `ACTION_COPY_DIR` in
+Changes outside this directory: a `mirage2000` case in `configure.in` and `configure`, and `ACTION_COPY_DIR` in
 `arch/all-native/econsole` (needed to boot to the shell from `ECON:`; useful to any port that does; merged
-upstream as #2706); and Ruler.mcc's tags named before `DoSuperMethod()` (it didn't compile where that's a macro).
+upstream as #2706).
