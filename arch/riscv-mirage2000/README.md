@@ -94,7 +94,9 @@ window on Ida's keyboard and move the pointer with Ida's mouse. **The Workbench*
 system (`workbench-complete`, `compiler-posixc`, `compiler-stdcio`) on its own card boots to Wanderer's desktop at
 960 x 540 in 256 colours; drawers open, windows drag. Without the theme for now: AROS's themed decorations are
 true-colour only, and Intuition doesn't fall back to its plain look on an 8-bit screen (the screen fails to open).
-Next: the SDRAM as chip RAM (32 MB), for 16- and 32-bit screens.
+Since December 14 the Mirage 2000's chip RAM is 32 MB (the SDRAM module behind Mira, its memory controller): AROS
+uses it as MEMF_CHIP, Iris's driver offers 8-, 16- and 32-bit screens, and the Workbench runs in true colour, with
+its theme. The Mirage 2000 project now pauses until its board (the Tang Console) arrives.
 
 Changes outside this directory: a `mirage2000` case in `configure.in` and `configure`, and `ACTION_COPY_DIR` in
 `arch/all-native/econsole` (needed to boot to the shell from `ECON:`; useful to any port that does; merged
