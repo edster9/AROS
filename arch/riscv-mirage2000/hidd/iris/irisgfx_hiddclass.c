@@ -221,7 +221,7 @@ VOID IrisGfxDisplay__Hidd_Display__NominalDimensions(OOP_Class *cl, OOP_Object *
     if (msg->height)
         *msg->height = IRIS_HEIGHT / 2;
     if (msg->depth)
-        *msg->depth = 8;
+        *msg->depth = 16;               /* the Workbench in 65,536 colours (Day 5: 32 MB of chip RAM) */
 }
 
 /* ---------------------------------------------------------------- */

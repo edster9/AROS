@@ -23,7 +23,7 @@
  * 256 24-bit colours, or 16-bit RGB 5:6:5 (a little-endian halfword).
  */
 #define IRIS_CHIPRAM_BASE   0xE8000000UL    /* chip RAM: what the chips can see */
-#define IRIS_CHIPRAM_SIZE   0x00080000UL    /* 512 KB of block RAM (32 MB of SDRAM later) */
+#define IRIS_CHIPRAM_SIZE   0x02000000UL    /* 32 MB: the SDRAM, behind Mira (MEMF_CHIP) */
 
 #define IRIS_REGS           0xEF040000UL
 #define IRIS_CONTROL        0x000           /* bit 0 ENABLE, bits 6:4 DEPTH */
@@ -75,8 +75,6 @@ struct IrisGfx_staticdata
 
     /* Chip RAM is the display's own memory: screens are allocated from it here,
        and exec never sees it (a plain list of free chunks). */
-    struct MemHeader        chipmem;
-    struct SignalSemaphore  chiplock;
 };
 
 struct IrisGfxBase

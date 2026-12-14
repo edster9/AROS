@@ -88,21 +88,18 @@ void IrisShowBitMap(struct IrisGfx_staticdata *xsd, struct IrisGfxBitMapData *da
 /* Chip RAM                                                          */
 /* ---------------------------------------------------------------- */
 
+/* Screens come from chip RAM, exec's MEMF_CHIP pool (the kernel describes it:
+   the SDRAM behind Mira). Until Day 5, the driver kept a private 512 KB. */
 static APTR ChipAlloc(struct IrisGfx_staticdata *xsd, ULONG size)
 {
-    APTR mem;
-
-    ObtainSemaphore(&xsd->chiplock);
-    mem = Allocate(&xsd->chipmem, size);
-    ReleaseSemaphore(&xsd->chiplock);
-    return mem;
+    (void)xsd;
+    return AllocMem(size, MEMF_CHIP);
 }
 
 static void ChipFree(struct IrisGfx_staticdata *xsd, APTR mem, ULONG size)
 {
-    ObtainSemaphore(&xsd->chiplock);
-    Deallocate(&xsd->chipmem, mem, size);
-    ReleaseSemaphore(&xsd->chiplock);
+    (void)xsd;
+    FreeMem(mem, size);
 }
 
 /* ---------------------------------------------------------------- */

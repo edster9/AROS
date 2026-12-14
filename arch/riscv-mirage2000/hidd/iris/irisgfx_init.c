@@ -64,23 +64,11 @@ static const STRPTR interfaces[ATTRBASES_NUM] =
 static int IrisGfx_Init(LIBBASETYPEPTR LIBBASE)
 {
     struct IrisGfx_staticdata *xsd = &LIBBASE->xsd;
-    struct MemChunk *mc = (struct MemChunk *)IRIS_CHIPRAM_BASE;
     struct GfxBase *GfxBase;
     int res = FALSE;
 
     D(bug("[IrisGfx] Init\n"));
 
-    /* Chip RAM: one free chunk to begin with. Only screens live here. */
-    mc->mc_Next  = NULL;
-    mc->mc_Bytes = IRIS_CHIPRAM_SIZE;
-    xsd->chipmem.mh_Node.ln_Type = NT_MEMORY;
-    xsd->chipmem.mh_Node.ln_Name = "Iris chip RAM";
-    xsd->chipmem.mh_Attributes   = MEMF_CHIP | MEMF_PUBLIC;
-    xsd->chipmem.mh_First        = mc;
-    xsd->chipmem.mh_Lower        = (APTR)IRIS_CHIPRAM_BASE;
-    xsd->chipmem.mh_Upper        = (APTR)(IRIS_CHIPRAM_BASE + IRIS_CHIPRAM_SIZE);
-    xsd->chipmem.mh_Free         = IRIS_CHIPRAM_SIZE;
-    InitSemaphore(&xsd->chiplock);
     xsd->scalex = xsd->scaley = 1;
 
     /* Nothing on show yet: just the (black) border. */

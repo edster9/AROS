@@ -274,25 +274,22 @@ void __attribute__((noreturn)) kernel_cstart(unsigned long hartid, void *fdt,
             memhigh = dtb & ~(IPTR)4095;
 
         /*
-         * MEMF_CHIP must be answerable, or every caller asking for it gets
-         * NULL with nothing to say why: graphics.library's AllocRaster()
-         * among them, so Text() draws nothing. On the Mirage 2000 chip RAM
-         * is the memory the custom chips can see (0xE800_0000), but today
-         * that is 512 KB of block RAM and Iris's driver (irisgfx.hidd) keeps
-         * it for screens. Until the SDRAM becomes chip RAM, the lowest 8 MB
-         * of fast RAM answer MEMF_CHIP requests (as on riscv64-sbi), at a
-         * lower priority so ordinary allocations use the rest first.
+         * Chip RAM: the memory the custom chips can see, the Amiga's meaning
+         * of MEMF_CHIP. On the Mirage 2000 that is the SDRAM module behind
+         * Mira, 32 MB at 0xE800_0000: screens, and what the blitter, copper
+         * and sound will work on. The CPU reaches it through its AHB port,
+         * more slowly than its own fast RAM, so it has a lower priority:
+         * ordinary allocations use fast RAM first. (Days 3 and 4: 8 MB of
+         * fast RAM stood in, as chip RAM was then 512 KB of block RAM.)
          */
-        chipmh = (struct MemHeader *)memlow;
-        krnCreateMemHeader("Chip Memory", -6, (APTR)memlow, M2K_CHIPMEM_STANDIN,
-                           MEMF_CHIP | MEMF_PUBLIC | MEMF_KICK | MEMF_LOCAL |
-                           MEMF_24BITDMA | MEMF_31BIT);
+        chipmh = (struct MemHeader *)M2K_CHIP_BASE;
+        krnCreateMemHeader("Chip Memory", -10, (APTR)M2K_CHIP_BASE, M2K_CHIP_SIZE,
+                           MEMF_CHIP | MEMF_PUBLIC | MEMF_KICK | MEMF_LOCAL);
         {
             struct MemHeader *tmh = krnConvertMemHeaderToTLSF(chipmh);
             if (tmh)
                 chipmh = tmh;
         }
-        memlow += M2K_CHIPMEM_STANDIN;
 
         mh = (struct MemHeader *)memlow;
         krnCreateMemHeader("System Memory", 0, (APTR)memlow, memhigh - memlow,
