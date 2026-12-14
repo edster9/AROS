@@ -706,14 +706,11 @@ IPTR Ruler__MUIM_HandleEvent(Class *cl, Object *obj, struct MUIP_HandleEvent *ms
         data->position = value;
         data->selected = TRUE;
         ++data->changed;
-        /* Notify through the superclass without accepting external writes.
-           (The tags are named first: where DoSuperMethod is a macro, as with
-           AROS_SLOWSTACKMETHODS, the commas of an inline array would split
-           its arguments.) */
-        struct TagItem changed[] = {
+        /* Notify through the superclass without accepting external writes. */
+        struct TagItem tags[] = {
             { MUIA_Ruler_Changed, data->changed }, { TAG_DONE, 0 }
         };
-        DoSuperMethod(cl, obj, OM_SET, (IPTR)changed, NULL);
+        DoSuperMethod(cl, obj, OM_SET, (IPTR)tags, NULL);
     }
     return MUI_EventHandlerRC_Eat;
 }
