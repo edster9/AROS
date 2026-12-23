@@ -228,6 +228,21 @@ static BPTR LDLoad(struct IntLDDemonBase *ldBase, struct Process *caller, STRPTR
 }
 
 /*
+ * rt_MatchTag of a candidate at addr. LDInit() steps two bytes at a
+ * time, so the field may be misaligned, and a CPU that traps on
+ * misaligned loads stops on a plain read: copy it out with memcpy(), so
+ * the compiler can't assume the alignment of struct Resident.
+ */
+static inline const struct Resident *LDReadMatchTag(CONST_STRPTR addr)
+{
+    const struct Resident *tag;
+
+    memcpy(&tag, addr + offsetof(struct Resident, rt_MatchTag), sizeof(tag));
+
+    return tag;
+}
+
+/*
   Library *LDInit(seglist, DOSBase)
     Initialise the library.
 */
@@ -252,9 +267,18 @@ static struct Library *LDInit(BPTR seglist, struct List *list, STRPTR resname, s
         )
         {
             struct Resident *res = (struct Resident *)addr;
-            if(    res->rt_MatchWord == RTC_MATCHWORD
-                && res->rt_MatchTag == res )
+            if(    *(UWORD *)addr == RTC_MATCHWORD
+                && LDReadMatchTag(addr) == res )
             {
+                /* Reject only autoinit residents that Exec would add to another
+                   list. CallLDInit would unload the segment with the node still linked. */
+                if ((res->rt_Flags & RTF_AUTOINIT) &&
+                    ((res->rt_Type == NT_DEVICE && list != &SysBase->DeviceList) ||
+                     ((res->rt_Type == NT_LIBRARY || res->rt_Type == NT_HIDD) &&
+                      list != &SysBase->LibList) ||
+                     (res->rt_Type == NT_RESOURCE && list != &SysBase->ResourceList)))
+                    return NULL;
+
                 D(bug("[LDInit] Calling InitResident(%p) on %s\n", res, res->rt_Name));
                 /* AOS compatibility requirement.
                  * Ramlib ignores InitResident() return code.

@@ -938,6 +938,7 @@ MESON
 CMAKE
 MMAKE
 AWK
+HOST_CC_NAME
 PKG_CONFIG_LIBDIR
 PKG_CONFIG_PATH
 PKG_CONFIG
@@ -1087,6 +1088,7 @@ CPP
 PKG_CONFIG
 PKG_CONFIG_PATH
 PKG_CONFIG_LIBDIR
+HOST_CC_NAME
 PYTHON
 LZMA_CFLAGS
 LZMA_LIBS
@@ -1874,6 +1876,10 @@ Some influential environment variables:
               directories to add to pkg-config's search path
   PKG_CONFIG_LIBDIR
               path overriding pkg-config's built-in search path
+  HOST_CC_NAME
+              program name of the host C compiler, from which the host LLVM
+              tool names are derived (default: the first word of CC that is
+              not an option, without its directory)
   PYTHON      the Python interpreter
   LZMA_CFLAGS C compiler flags for LZMA, overriding pkg-config
   LZMA_LIBS   linker flags for LZMA, overriding pkg-config
@@ -5355,15 +5361,27 @@ if test "$IS_SUN_COMPILER" -ne "0"; then
     HOST_TOOLCHAIN_FAMILY=sun
 fi
 IS_LLVM_COMPILER=`echo $HOST_COMPILER_VERSION | grep -i -c -E 'LLVM|clang'`
-# $CC may carry extra options (newer autoconf appends e.g. -std=gnu23), so
-# only look at the compiler command itself when deriving the tool names.
-CC_BASE_CMD=`echo "$CC_BASE" | sed -e 's| .*||'`
+# $CC may carry extra options (newer autoconf appends e.g. -std=gnu23) and
+# may name the compiler with its directory, so derive the tool names from
+# the compiler's program name alone.
+
+if test -z "$HOST_CC_NAME"; then
+    for aros_cc_word in $CC_BASE; do
+        case "$aros_cc_word" in
+            -*) continue ;;
+        esac
+        HOST_CC_NAME=`basename "$aros_cc_word"`
+        break
+    done
+fi
 if test "$IS_LLVM_COMPILER" -ne "0"; then
-    if test "$CC_BASE_CMD" != "gcc"; then
+    if test "$HOST_CC_NAME" != "gcc"; then
         HOST_TOOLCHAIN_CC=clang
         HOST_TOOLCHAIN_CXX=clang++
         HOST_TOOLCHAIN_PREFIX=llvm-
-        HOST_TOOLCHAIN_SUFFIX="`echo $CC_BASE_CMD | sed -e \"s|clang||g\"`"
+        # The version of a versioned clang, e.g. -18 of clang-18; none for
+        # a clang installed as cc
+        HOST_TOOLCHAIN_SUFFIX=`expr "X$HOST_CC_NAME" : 'X.*clang\(.*\)'`
         HOST_TOOLCHAIN_FAMILY=llvm
     else
         IS_GNU_COMPILER=1
@@ -6235,6 +6253,22 @@ re-running configure" "$LINENO" 5
 fi
         { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $LOC" >&5
 printf "%s\n" "$LOC" >&6; }
+        # Response files use $(file ...), introduced in GNU make 4.0.
+        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for GNU make 4 or newer for MetaMake" >&5
+printf %s "checking for GNU make 4 or newer for MetaMake... " >&6; }
+        aros_host_make=
+        for aros_make in make gmake; do
+            case `"$aros_make" --version 2>/dev/null` in
+                "GNU Make "[0-3].*) ;;
+                "GNU Make "*) aros_host_make=$aros_make; break ;;
+            esac
+        done
+        if test -z "$aros_host_make"
+then :
+  as_fn_error $? "GNU make 4 or newer is required as make or gmake" "$LINENO" 5
+fi
+        { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $aros_host_make" >&5
+printf "%s\n" "$aros_host_make" >&6; }
         aros_host_arch="darwin"
         host_cc_elf=no
         if [ -z ${SED+x} ]; then
@@ -11609,6 +11643,37 @@ printf "%s\n" "$darwin_sdk_path" >&6; }
                 ;;
             *)
                 as_fn_error $? "\"Unsupported CPU '$target_cpu' for virt\"" "$LINENO" 5
+                ;;
+        esac
+        ;;
+
+    rp2350)
+        aros_flavour="standalone"
+        aros_target_arch="rp2350"
+        aros_isa_flags="$""(ISA_RISCV_FLAGS)"
+        aros_shared_default="no"
+        llvm_target_cpu="RISCV"
+                        if test "$aros_toolchain" = "llvm"; then
+            as_fn_error $? "\"The RP2350 is built without the A extension: only the gnu toolchain links its atomic helpers (libriscvatomic) by default - use --with-toolchain=gnu\"" "$LINENO" 5
+        fi
+        aros_kernel_toolchain=$aros_toolchain
+        kernel_toolchain_c_compiler=$toolchain_c_compiler
+        kernel_toolchain_cxx_compiler=$toolchain_cxx_compiler
+                                                                                        gcc_default_cpu="rv32im_zicsr_zifencei_zba_zbb_zbs_zbkb_zca_zcb_zcmp"
+        gcc_default_mode="ilp32"
+        use_libatomic=no
+                        aros_enable_mmu=no
+                        PLATFORM_RISCVMMODE="#define __AROSPLATFORM_RISCV_MMODE__"
+        case "$target_cpu" in
+            *riscv64*)
+                as_fn_error $? "\"The RP2350 Hazard3 cores are 32bit - use --target=rp2350-riscv\"" "$LINENO" 5
+                ;;
+            *riscv*)
+                aros_target_cpu="riscv"
+                aros_object_format="riscvelf_aros"
+                ;;
+            *)
+                as_fn_error $? "\"Unsupported CPU '$target_cpu' for RP2350\"" "$LINENO" 5
                 ;;
         esac
         ;;
