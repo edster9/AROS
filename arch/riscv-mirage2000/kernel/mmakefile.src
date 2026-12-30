@@ -21,6 +21,7 @@ PRIV_KERNEL_INCLUDES = \
 CFILES := \
         kernel_startup \
         kernel_console \
+        kernel_profile \
         kernel_unaligned
 
 AFILES := \
@@ -106,7 +107,7 @@ kernel-mirage2000-riscv-tests: $(OSGENDIR)/boot/core-tests.elf
 #MM     kernel-sdspi-kobj kernel-partition-kobj kernel-fs-fat-kobj \
 #MM     kernel-hidd-idakbd-kobj kernel-hidd-idamouse-kobj
 #MM
-kernel-mirage2000-riscv: $(OSGENDIR)/boot/core.elf $(OSGENDIR)/boot/core-shell.elf
+kernel-mirage2000-riscv: $(OSGENDIR)/boot/core.elf $(OSGENDIR)/boot/core-shell.elf $(OSGENDIR)/boot/core-prof.elf
 		$(Q)$(NOP)
 
 #MM- kernel-mirage2000-riscv-quick: kernel-kernel-kobj-quick kernel-exec-kobj-quick kernel-task-kobj-quick kernel-utility-kobj-quick kernel-mirage2000-riscv
@@ -135,6 +136,12 @@ $(OSGENDIR)/boot/core-shell.elf: $(GFX_KOS) $(SRCDIR)/$(CURDIR)/ldscript.lds
 		@$(ECHO) "Creating   $@"
 		%mkdirs_q $(OSGENDIR)/boot
 		@$(KERNEL_LD) --defsym=m2kCmdLine=m2kCmdLineShell -Map $(OSGENDIR)/boot/core-shell.map -T $(SRCDIR)/$(CURDIR)/ldscript.lds -o $@ $(filter %.o %.ko,$^) $(ELFCORELIBS)
+
+# core-prof.elf: core.elf with the sampling profiler on (kernel_profile.c)
+$(OSGENDIR)/boot/core-prof.elf: $(GFX_KOS) $(SRCDIR)/$(CURDIR)/ldscript.lds
+		@$(ECHO) "Creating   $@"
+		%mkdirs_q $(OSGENDIR)/boot
+		@$(KERNEL_LD) --defsym=m2kCmdLine=m2kCmdLineProfile -Map $(OSGENDIR)/boot/core-prof.map -T $(SRCDIR)/$(CURDIR)/ldscript.lds -o $@ $(filter %.o %.ko,$^) $(ELFCORELIBS)
 
 #MM kernel-kernel-mirage2000-riscv : includes
 

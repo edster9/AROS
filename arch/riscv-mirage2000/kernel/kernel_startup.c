@@ -81,6 +81,7 @@ extern char __kernel_end[];
 const char m2kCmdLineTests[]   = "testsched testfpu testdisable testcache testpreempt";
 const char m2kCmdLineShell[]   = "econsole";
 const char m2kCmdLineDisplay[] = "";
+const char m2kCmdLineProfile[] = "profile";     /* core-prof.elf: kernel_profile.c */
 extern const char m2kCmdLine[];
 
 #define BOOTTAG_MAX 12
@@ -247,6 +248,9 @@ void __attribute__((noreturn)) kernel_cstart(unsigned long hartid, void *fdt,
     krnUartPutStr("\ncmdline:   ");
     krnUartPutStr(cmdline);
     krnUartPutStr("\n");
+
+    if (streq(cmdline, m2kCmdLineProfile))
+        __riscv_arosintern.RVI_TimerTick = m2kProfileTick;
 
     /* The 100 Hz tick, and M-mode interrupt delivery */
     krnTimerInit(M2K_TIMEBASE_HZ, 100);
