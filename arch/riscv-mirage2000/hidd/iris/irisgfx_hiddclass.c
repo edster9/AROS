@@ -420,6 +420,7 @@ OOP_Object *IrisGfxDisplay__Hidd_Display__Show(OOP_Class *cl, OOP_Object *o, str
         struct IrisGfxBitMapData *data = OOP_INST_DATA(xsd->bmclass, msg->bitMap);
 
         data->disp = TRUE;
+        IrisCopyRect(data, 0, 0, data->width, data->height);
         IrisShowBitMap(xsd, data);
     }
     else

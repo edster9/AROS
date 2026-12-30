@@ -96,7 +96,8 @@ struct IrisGfxDisplayData
 
 struct IrisGfxBitMapData
 {
-    UBYTE       *chip;          /* the pixels, in chip RAM */
+    UBYTE       *fast;          /* the pixels AROS draws, in fast RAM (the base class's buffer) */
+    UBYTE       *chip;          /* the pixels Iris shows, in chip RAM: copied from there */
     ULONG       chipsize;
     LONG        width, height;
     ULONG       bytesperrow;
@@ -136,6 +137,7 @@ struct IrisGfxBitMapData
 /* irisgfx_bitmapclass.c */
 void IrisShowBitMap(struct IrisGfx_staticdata *xsd, struct IrisGfxBitMapData *data);
 void IrisBlank(void);
+void IrisCopyRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG h);
 /* irisgfx_hiddclass.c */
 void IrisPlaceCursor(struct IrisGfx_staticdata *xsd);
 

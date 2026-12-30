@@ -3,10 +3,15 @@
 
     Desc: Iris, the Mirage 2000's display chip: the screen bitmap class.
 
-    A screen's bitmap is an ordinary chunky bitmap whose pixels are in chip
-    RAM, where Iris reads them: showing a screen, or dragging it, only
-    reprograms Iris (where the picture starts, where it goes on the display);
-    nothing is copied.
+    A screen's bitmap is an ordinary chunky bitmap in fast RAM, where AROS
+    draws, and a copy of it in chip RAM, where Iris reads it. After each piece
+    of drawing AROS tells us which rectangle changed (UpdateRect), and that is
+    copied. The CPU reads chip RAM very slowly (it is never cached: 8 MB/s
+    against 170), and much of drawing reads: scrolling, moving a window,
+    blending. This way it never does.
+
+    Showing a screen, or dragging it, only reprograms Iris (where the picture
+    starts, where it goes on the display).
 */
 
 #define DEBUG 0
@@ -37,6 +42,37 @@ void IrisBlank(void)
     iris_write(IRIS_SIZE, 0);
     iris_write(IRIS_BORDER, 0x000000);
     iris_write(IRIS_CONTROL, IRIS_ENABLE | IRIS_DEPTH_8);
+}
+
+/* A rectangle of the bitmap to chip RAM: whole 32-bit words, chip RAM's own size */
+void IrisCopyRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG h)
+{
+    ULONG first, words, n;
+
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (w > data->width - x)  w = data->width - x;
+    if (h > data->height - y) h = data->height - y;
+    if (w <= 0 || h <= 0)
+        return;
+
+    first = ((ULONG)x * data->bytesperpix) & ~3UL;
+    words = ((((ULONG)(x + w) * data->bytesperpix) + 3) >> 2) - (first >> 2);
+    first += (ULONG)y * data->bytesperrow;
+
+    for (; h > 0; h--, first += data->bytesperrow)
+    {
+        const ULONG    *s = (const ULONG *)(data->fast + first);
+        volatile ULONG *d = (volatile ULONG *)(data->chip + first);
+
+        for (n = words; n >= 8; n -= 8, s += 8, d += 8)
+        {
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
+            d[4] = s[4]; d[5] = s[5]; d[6] = s[6]; d[7] = s[7];
+        }
+        for (; n; n--)
+            *d++ = *s++;
+    }
 }
 
 /* Program Iris to show this bitmap at its offset on the display. */
@@ -116,11 +152,7 @@ OOP_Object *IrisGfxBM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New 
         OOP_Object *display = NULL, *pf = NULL, *sync = NULL, *spf = NULL, *dmenum = NULL;
         HIDDT_ModeID modeid = vHidd_ModeID_Invalid;
         IPTR width = 0, height = 0, bpr = 0, bpp = 0, hdisp = 0, vdisp = 0, model = 0;
-        struct TagItem buftags[] =
-        {
-            { aHidd_ChunkyBM_Buffer, 0 },
-            { TAG_DONE,              0 }
-        };
+        IPTR fast = 0;
 
         OOP_GetAttr(o, aHidd_BitMap_Display, (IPTR *)&display);
         OOP_GetAttr(o, aHidd_BitMap_PixFmt, (IPTR *)&pf);
@@ -161,8 +193,14 @@ OOP_Object *IrisGfxBM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New 
         data->scaley      = IRIS_HEIGHT / vdisp;
         data->haspalette  = (model == vHidd_ColorModel_Palette);
 
-        /* The pixels go to chip RAM, where Iris can see them. (The base class
-           frees the buffer it made in fast RAM when given ours.) */
+        /* AROS draws in the base class's buffer; Iris shows a copy of it in chip RAM. */
+        OOP_GetAttr(o, aHidd_ChunkyBM_Buffer, &fast);
+        data->fast = (UBYTE *)fast;
+        if (!data->fast || (fast & 3))
+        {
+            bug("[IrisGfx] the bitmap's buffer in fast RAM is missing or not aligned (%p)\n", data->fast);
+            goto fail;
+        }
         data->chipsize = bpr * height;
         data->chip = ChipAlloc(XSD(cl), data->chipsize);
         if (!data->chip)
@@ -172,8 +210,6 @@ OOP_Object *IrisGfxBM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New 
             goto fail;
         }
         memset(data->chip, 0, data->chipsize);
-        buftags[0].ti_Data = (IPTR)data->chip;
-        OOP_SetAttrs(o, buftags);
 
         D(bug("[IrisGfx] bitmap %p: %ldx%ld, %lu bytes a row, %lu a pixel, chip RAM %p, mode %ux%u\n",
               o, width, height, bpr, bpp, data->chip, data->dispwidth, data->dispheight));
@@ -203,8 +239,7 @@ VOID IrisGfxBM__Root__Dispose(OOP_Class *cl, OOP_Object *o, OOP_Msg msg)
         IrisBlank();
     }
 
-    /* The base class doesn't own our buffer, so it leaves it alone; the
-       object (and data) are gone after this */
+    /* The base class frees its own buffer; the object (and data) are gone after this */
     OOP_DoSuperMethod(cl, o, msg);
 
     if (chip)
@@ -245,6 +280,15 @@ VOID IrisGfxBM__Root__Set(OOP_Class *cl, OOP_Object *o, struct pRoot_Set *msg)
         if (data->disp)
             IrisShowBitMap(XSD(cl), data);
     }
+}
+
+/* AROS has drawn something: show it */
+VOID IrisGfxBM__Hidd_BitMap__UpdateRect(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_UpdateRect *msg)
+{
+    struct IrisGfxBitMapData *data = OOP_INST_DATA(cl, o);
+
+    if (data->disp)             /* (a hidden one is copied whole when it's shown) */
+        IrisCopyRect(data, msg->x, msg->y, msg->width, msg->height);
 }
 
 BOOL IrisGfxBM__Hidd_BitMap__SetColors(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_SetColors *msg)
