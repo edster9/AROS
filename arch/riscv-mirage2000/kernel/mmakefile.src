@@ -20,7 +20,8 @@ PRIV_KERNEL_INCLUDES = \
 # Platform files
 CFILES := \
         kernel_startup \
-        kernel_console
+        kernel_console \
+        kernel_unaligned
 
 AFILES := \
         startup
