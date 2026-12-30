@@ -217,12 +217,21 @@ fegetenv(fenv_t *__envp)
 }
 
 __fenv_static inline int
-feholdexcept(fenv_t *__envp __unused)
+feholdexcept(fenv_t *__envp)
 {
 
-	/* No exception traps. */
+	/*
+	 * Save the environment and clear the flags. RISC-V has no exception
+	 * traps, so it is always in non-stop mode. The save matters: callers
+	 * (lrint() and others) give the environment back to feupdateenv() or
+	 * fesetenv() without looking at the result, and a rounding mode of 5
+	 * to 7, out of whatever *__envp held, makes every later instruction
+	 * that rounds an illegal one.
+	 */
+	__rfs(*__envp);
+	__asm __volatile("csrw fflags, zero");
 
-	return (-1);
+	return (0);
 }
 
 __fenv_static inline int
