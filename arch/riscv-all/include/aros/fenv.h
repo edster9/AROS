@@ -58,6 +58,11 @@ extern const fenv_t	__fe_dfl_env;
  * fenv_t and fexcept_t are 64 bits wide, but a CSR operand is one
  * register. Go through an unsigned long so that RV32 reads and writes
  * fcsr with a single register and the upper word of the result is zero.
+ *
+ * The mv before the write is for the Andes A25: a value just loaded through
+ * a pointer must pass through an instruction before it goes to fcsr, or the
+ * pointer's low bits are written instead (see FPU_RESTORE in riscv-native's
+ * kernel_cpu.c).
  */
 #ifndef __riscv_float_abi_soft
 #define	__rfs(__fcsr)	do {						\
@@ -67,7 +72,7 @@ extern const fenv_t	__fe_dfl_env;
 } while (0)
 #define	__wfs(__fcsr)	do {						\
 	unsigned long __r = (unsigned long)(__fcsr);			\
-	__asm __volatile("csrw fcsr, %0" :: "r" (__r));		\
+	__asm __volatile("mv %0, %0\n\tcsrw fcsr, %0" : "+r" (__r));	\
 } while (0)
 #endif
 

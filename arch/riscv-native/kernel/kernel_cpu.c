@@ -214,8 +214,16 @@ ADD2INITLIB(krnRVProbeFPU, 5);
         FSX "f30, 240(%1)\n " FSX "f31, 248(%1)\n" \
         "csrr %0, fcsr\n"
 
+/*
+ * fcsr goes through a register-to-register move on its way in. On an Andes
+ * A25 (Gowin's AE350) a csrw to fcsr, frm or fflags of a value just loaded
+ * through a pointer writes the low bits of the pointer instead; a nop or two
+ * between don't help, a use of the value does. Measured on the board. Tasks
+ * came back with an invalid rounding mode, and their next instruction that
+ * rounded was an illegal one.
+ */
 #define FPU_RESTORE(FLX) \
-        "csrw fcsr, %1\n" \
+        "mv t0, %1\n csrw fcsr, t0\n" \
         FLX "f0,  0(%0)  \n " FLX "f1,  8(%0)  \n " FLX "f2,  16(%0) \n" \
         FLX "f3,  24(%0) \n " FLX "f4,  32(%0) \n " FLX "f5,  40(%0) \n" \
         FLX "f6,  48(%0) \n " FLX "f7,  56(%0) \n " FLX "f8,  64(%0) \n" \
@@ -264,14 +272,14 @@ static void krnRestoreFPU(struct FpuContext *fpu)
 {
 #ifdef __riscv_flen
     asm volatile(FPU_RESTORE(FLX)
-                 : : "r"(fpu->f), "r"((unsigned long)fpu->fcsr) : "memory");
+                 : : "r"(fpu->f), "r"((unsigned long)fpu->fcsr) : "t0", "memory");
 #else
     if (krnFPUWidth == 64)
         asm volatile(FPU_ARCH_D FPU_RESTORE("fld ") FPU_ARCH_END
-                     : : "r"(fpu->f), "r"((unsigned long)fpu->fcsr) : "memory");
+                     : : "r"(fpu->f), "r"((unsigned long)fpu->fcsr) : "t0", "memory");
     else
         asm volatile(FPU_ARCH_F FPU_RESTORE("flw ") FPU_ARCH_END
-                     : : "r"(fpu->f), "r"((unsigned long)fpu->fcsr) : "memory");
+                     : : "r"(fpu->f), "r"((unsigned long)fpu->fcsr) : "t0", "memory");
 #endif
 }
 
