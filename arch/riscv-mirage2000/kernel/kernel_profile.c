@@ -34,7 +34,8 @@ void krnTimerTick(struct ExceptionContext *ctx);
 struct slot { uint32_t pc, ra, n; };
 
 static struct slot slots[SLOTS];
-static struct { struct Task *t; uint32_t n; } tasks[TASKS];
+/* (the name is copied: by the time of the report the task may be gone, and its name with it) */
+static struct { struct Task *t; uint32_t n; char name[24]; } tasks[TASKS];
 static uint32_t used, lost, busy, idle, win, winbusy, lastcyc, lastins;
 static uint64_t cycles, instrs, lastidle, lasttime;
 
@@ -81,7 +82,7 @@ static void dump(void)
     {
         num("[prof] task ", tasks[i].n);
         krnUartPutStr(" ");
-        krnUartPutStr(tasks[i].t && tasks[i].t->tc_Node.ln_Name ? tasks[i].t->tc_Node.ln_Name : "?");
+        krnUartPutStr(tasks[i].name);
         krnUartPutStr("\n");
     }
     for (i = 0; i < SLOTS; i++)
@@ -139,7 +140,15 @@ void m2kProfileTick(struct ExceptionContext *ctx)
         for (i = 0; i < TASKS - 1 && tasks[i].n && tasks[i].t != t; i++)
             ;
         tasks[i].t = t;
-        tasks[i].n++;
+        if (!tasks[i].n++)
+        {
+            const char *name = t && t->tc_Node.ln_Name ? t->tc_Node.ln_Name : "?";
+            uint32_t c;
+
+            for (c = 0; c < sizeof(tasks[i].name) - 1 && name[c]; c++)
+                tasks[i].name[c] = name[c];
+            tasks[i].name[c] = 0;
+        }
     }
 
     if (++win == WINDOW)
