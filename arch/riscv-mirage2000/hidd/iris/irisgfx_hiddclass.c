@@ -357,8 +357,8 @@ VOID IrisGfxDisplay__Hidd_Display__SetCursorVisible(OOP_Class *cl, OOP_Object *o
     IrisPlaceCursor(xsd);
 }
 
-/* Screens (displayable bitmaps) are ours, in chip RAM; anything else is an
-   ordinary chunky bitmap in fast RAM. */
+/* Screens (displayable bitmaps) are ours; anything else is an ordinary chunky
+   bitmap. */
 OOP_Object *IrisGfxDisplay__Hidd_Display__CreateObject(OOP_Class *cl, OOP_Object *o,
                                                        struct pHidd_Display_CreateObject *msg)
 {
@@ -421,7 +421,7 @@ OOP_Object *IrisGfxDisplay__Hidd_Display__Show(OOP_Class *cl, OOP_Object *o, str
         struct IrisGfxBitMapData *data = OOP_INST_DATA(xsd->bmclass, msg->bitMap);
 
         data->disp = TRUE;
-        IrisCopyRect(data, 0, 0, data->width, data->height);
+        IrisUpdateRect(data, 0, 0, data->width, data->height);
         IrisShowBitMap(xsd, data);
     }
     else

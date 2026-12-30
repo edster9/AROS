@@ -4,11 +4,14 @@
     Desc: Iris, the Mirage 2000's display chip: the screen bitmap class.
 
     A screen's bitmap is an ordinary chunky bitmap in fast RAM, where AROS
-    draws, and a copy of it in chip RAM, where Iris reads it. After each piece
-    of drawing AROS tells us which rectangle changed (UpdateRect), and that is
-    copied. The CPU reads chip RAM very slowly (it is never cached: 8 MB/s
-    against 170), and much of drawing reads: scrolling, moving a window,
-    blending. This way it never does.
+    draws and where Iris reads it. The CPU's data cache is between the two:
+    after each piece of drawing AROS tells us which rectangle changed
+    (UpdateRect), and the cache's lines of it are written back to memory.
+
+    The first Iris could only read chip RAM. The CPU reads that very slowly (it
+    is never cached: 8 MB/s against 170), and much of drawing reads: scrolling,
+    moving a window, blending. There, chip RAM holds a copy of the bitmap, and
+    the rectangle is copied into it.
 
     Showing a screen, or dragging it, only reprograms Iris (where the picture
     starts, where it goes on the display).
@@ -44,8 +47,8 @@ void IrisBlank(void)
     iris_write(IRIS_CONTROL, IRIS_ENABLE | IRIS_DEPTH_8);
 }
 
-/* A rectangle of the bitmap to chip RAM: whole 32-bit words, chip RAM's own size */
-void IrisCopyRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG h)
+/* The CPU has drawn this rectangle: make sure Iris sees it. */
+void IrisUpdateRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG h)
 {
     ULONG first, words, n;
 
@@ -59,6 +62,25 @@ void IrisCopyRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG h
     first = ((ULONG)x * data->bytesperpix) & ~3UL;
     words = ((((ULONG)(x + w) * data->bytesperpix) + 3) >> 2) - (first >> 2);
     first += (ULONG)y * data->bytesperrow;
+
+    if (!data->chip)
+    {
+        /* Iris reads the bitmap itself: write the cache back. A big rectangle has more
+           lines than the cache: then all of the cache, whatever it holds. */
+        if ((words * 4 / DCACHE_LINE + 1) * (ULONG)h >= DCACHE_SIZE / DCACHE_LINE)
+            dcache_clean_all();
+        else
+            for (; h > 0; h--, first += data->bytesperrow)
+            {
+                ULONG a = (ULONG)(data->fast + first), end = a + words * 4;
+
+                for (a &= ~(ULONG)(DCACHE_LINE - 1); a < end; a += DCACHE_LINE)
+                    dcache_clean_line(a);
+            }
+        return;
+    }
+
+    /* To the copy in chip RAM: whole 32-bit words, its own size */
 
     for (; h > 0; h--, first += data->bytesperrow)
     {
@@ -96,8 +118,8 @@ void IrisShowBitMap(struct IrisGfx_staticdata *xsd, struct IrisGfxBitMapData *da
     if (w < 0) w = 0;
     if (h < 0) h = 0;
 
-    first = (ULONG)(data->chip - (UBYTE *)IRIS_CHIPRAM_BASE)
-          + srcy * data->bytesperrow + srcx * data->bytesperpix;
+    first = data->chip ? (ULONG)(data->chip - (UBYTE *)IRIS_CHIPRAM_BASE) : (ULONG)data->fast | IRIS_BASE_MAIN;
+    first += srcy * data->bytesperrow + srcx * data->bytesperpix;
 
     D(bug("[IrisGfx] show %ldx%ld from +0x%lx (stride %lu) at %ld,%ld, x%u/x%u\n",
           w, h, first, data->bytesperrow, posx, posy, data->scalex, data->scaley));
@@ -125,8 +147,8 @@ void IrisShowBitMap(struct IrisGfx_staticdata *xsd, struct IrisGfxBitMapData *da
 /* Chip RAM                                                          */
 /* ---------------------------------------------------------------- */
 
-/* Screens come from chip RAM, exec's MEMF_CHIP pool (the kernel describes it:
-   the SDRAM behind Mira). Until Day 5, the driver kept a private 512 KB. */
+/* For the copies: exec's MEMF_CHIP pool (the kernel describes it: the SDRAM
+   behind Mira). Until Day 5, the driver kept a private 512 KB. */
 static APTR ChipAlloc(struct IrisGfx_staticdata *xsd, ULONG size)
 {
     (void)xsd;
@@ -193,7 +215,7 @@ OOP_Object *IrisGfxBM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New 
         data->scaley      = IRIS_HEIGHT / vdisp;
         data->haspalette  = (model == vHidd_ColorModel_Palette);
 
-        /* AROS draws in the base class's buffer; Iris shows a copy of it in chip RAM. */
+        /* AROS draws in the base class's buffer; Iris shows it, or a copy of it in chip RAM. */
         OOP_GetAttr(o, aHidd_ChunkyBM_Buffer, &fast);
         data->fast = (UBYTE *)fast;
         if (!data->fast || (fast & 3))
@@ -201,15 +223,18 @@ OOP_Object *IrisGfxBM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New 
             bug("[IrisGfx] the bitmap's buffer in fast RAM is missing or not aligned (%p)\n", data->fast);
             goto fail;
         }
-        data->chipsize = bpr * height;
-        data->chip = ChipAlloc(XSD(cl), data->chipsize);
-        if (!data->chip)
+        if (!XSD(cl)->mainmem)
         {
-            bug("[IrisGfx] a %ldx%ld screen (mode 0x%lx, %ux%u) needs %lu bytes of chip RAM: not enough free\n",
-                width, height, modeid, data->dispwidth, data->dispheight, data->chipsize);
-            goto fail;
+            data->chipsize = bpr * height;
+            data->chip = ChipAlloc(XSD(cl), data->chipsize);
+            if (!data->chip)
+            {
+                bug("[IrisGfx] a %ldx%ld screen (mode 0x%lx, %ux%u) needs %lu bytes of chip RAM: not enough free\n",
+                    width, height, modeid, data->dispwidth, data->dispheight, data->chipsize);
+                goto fail;
+            }
+            memset(data->chip, 0, data->chipsize);
         }
-        memset(data->chip, 0, data->chipsize);
 
         D(bug("[IrisGfx] bitmap %p: %ldx%ld, %lu bytes a row, %lu a pixel, chip RAM %p, mode %ux%u\n",
               o, width, height, bpr, bpp, data->chip, data->dispwidth, data->dispheight));
@@ -287,8 +312,8 @@ VOID IrisGfxBM__Hidd_BitMap__UpdateRect(OOP_Class *cl, OOP_Object *o, struct pHi
 {
     struct IrisGfxBitMapData *data = OOP_INST_DATA(cl, o);
 
-    if (data->disp)             /* (a hidden one is copied whole when it's shown) */
-        IrisCopyRect(data, msg->x, msg->y, msg->width, msg->height);
+    if (data->disp)             /* (a hidden one is brought up to date whole when it's shown) */
+        IrisUpdateRect(data, msg->x, msg->y, msg->width, msg->height);
 }
 
 BOOL IrisGfxBM__Hidd_BitMap__SetColors(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_SetColors *msg)

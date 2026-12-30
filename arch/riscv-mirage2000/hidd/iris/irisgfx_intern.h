@@ -18,7 +18,8 @@
 
 /*
  * The hardware (the Mirage 2000 project's rtl/iris/iris.v and
- * sw/include/mirage2000.h). Iris shows one screen from chip RAM, scaled up by
+ * sw/include/mirage2000.h). Iris shows one screen, from the CPU's main memory
+ * (the first Iris: from chip RAM only), scaled up by
  * whole numbers onto a 1920 x 1080 picture: 8-bit pixels through a palette of
  * 256 24-bit colours, or 16-bit RGB 5:6:5 (a little-endian halfword).
  */
@@ -27,7 +28,8 @@
 
 #define IRIS_REGS           0xEF040000UL
 #define IRIS_CONTROL        0x000           /* bit 0 ENABLE, bits 6:4 DEPTH */
-#define IRIS_BASE           0x004           /* first byte, as an offset into chip RAM (x4) */
+#define IRIS_BASE           0x004           /* first byte (x4): an offset into chip RAM, or with ... */
+#define IRIS_BASE_MAIN      0x80000000UL    /* ... this bit an address in main memory */
 #define IRIS_STRIDE         0x008           /* bytes from one line to the next (x4) */
 #define IRIS_SIZE           0x00C           /* bits 11:0 width, 26:16 height (source pixels) */
 #define IRIS_POS            0x010           /* bits 11:0 x, 26:16 y on the 1080p picture */
@@ -53,6 +55,32 @@ static inline void iris_write(ULONG reg, ULONG value)
     *(volatile ULONG *)(IRIS_REGS + reg) = value;
 }
 
+static inline ULONG iris_read(ULONG reg)
+{
+    return *(volatile ULONG *)(IRIS_REGS + reg);
+}
+
+/*
+ * The CPU's data cache (Andes A25: 32 KB, lines of 32 bytes) writes to main
+ * memory only when it needs the room, and Iris reads what is in the memory: after
+ * drawing, the cache's changed lines have to be written back. The cache commands
+ * are two CSRs: an address, and what to do.
+ */
+#define DCACHE_SIZE         32768
+#define DCACHE_LINE         32
+#define CCTL_L1D_VA_WB      1               /* write the line at this address back */
+#define CCTL_L1D_WB_ALL     7               /* write everything back (nothing is forgotten) */
+
+static inline void dcache_clean_line(ULONG addr)
+{
+    __asm__ volatile("csrw 0x7cb, %0\n\tcsrw 0x7cc, %1" : : "r"(addr), "r"(CCTL_L1D_VA_WB) : "memory");
+}
+
+static inline void dcache_clean_all(void)
+{
+    __asm__ volatile("csrw 0x7cc, %0" : : "r"(CCTL_L1D_WB_ALL) : "memory");
+}
+
 #define ATTRBASES_NUM 9
 
 struct IrisGfx_staticdata
@@ -74,8 +102,7 @@ struct IrisGfx_staticdata
     UBYTE                   cursorvisible;
     UBYTE                   scalex, scaley;     /* the shown screen's scale */
 
-    /* Chip RAM is the display's own memory: screens are allocated from it here,
-       and exec never sees it (a plain list of free chunks). */
+    UBYTE                   mainmem;            /* this Iris shows screens straight from main memory */
 };
 
 struct IrisGfxBase
@@ -97,7 +124,7 @@ struct IrisGfxDisplayData
 struct IrisGfxBitMapData
 {
     UBYTE       *fast;          /* the pixels AROS draws, in fast RAM (the base class's buffer) */
-    UBYTE       *chip;          /* the pixels Iris shows, in chip RAM: copied from there */
+    UBYTE       *chip;          /* only for an Iris that can't read main memory: a copy in chip RAM */
     ULONG       chipsize;
     LONG        width, height;
     ULONG       bytesperrow;
@@ -137,7 +164,7 @@ struct IrisGfxBitMapData
 /* irisgfx_bitmapclass.c */
 void IrisShowBitMap(struct IrisGfx_staticdata *xsd, struct IrisGfxBitMapData *data);
 void IrisBlank(void);
-void IrisCopyRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG h);
+void IrisUpdateRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG h);
 /* irisgfx_hiddclass.c */
 void IrisPlaceCursor(struct IrisGfx_staticdata *xsd);
 

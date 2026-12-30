@@ -1,8 +1,8 @@
 /*
     Copyright (c) 2026, The AROS Development Team. All rights reserved.
 
-    Desc: Iris, the Mirage 2000's display chip: driver start-up. Prepares the
-          chip RAM allocator and adds the driver to graphics.library.
+    Desc: Iris, the Mirage 2000's display chip: driver start-up. Finds out
+          what this Iris can do and adds the driver to graphics.library.
 */
 
 #define DEBUG 0
@@ -73,6 +73,11 @@ static int IrisGfx_Init(LIBBASETYPEPTR LIBBASE)
 
     /* Nothing on show yet: just the (black) border. */
     IrisBlank();
+
+    /* An Iris that reads main memory keeps this bit; the first one has no such bit. */
+    iris_write(IRIS_BASE, IRIS_BASE_MAIN);
+    xsd->mainmem = (iris_read(IRIS_BASE) & IRIS_BASE_MAIN) != 0;
+    bug("[IrisGfx] screens are shown from %s\n", xsd->mainmem ? "main memory" : "a copy in chip RAM");
 
     GfxBase = (struct GfxBase *)TaggedOpenLibrary(TAGGEDOPEN_GRAPHICS);
     if (!GfxBase)
