@@ -44,7 +44,10 @@ struct KernelBase;
 #define M2K_PLMT_BASE       0xE6000000UL    /* the AE350's machine timer       */
 #define M2K_PLMT_MTIME      (M2K_PLMT_BASE + 0x0)
 #define M2K_PLMT_MTIMECMP   (M2K_PLMT_BASE + 0x8)   /* hart 0                  */
-#define M2K_TIMEBASE_HZ     10000000UL      /* mtime_clk: 10 MHz                */
+/* mtime counts the machine's own clock (148.75 MHz on the board; measured), and
+   the system chip says how fast that is: asked, not assumed */
+#define M2K_SYS_CLOCK       0xEF000008UL
+#define M2K_TIMEBASE_HZ     (*(volatile uint32_t *)M2K_SYS_CLOCK)
 #define M2K_UART_BASE       0xEF010000UL    /* the Mirage 2000's UART          */
 
 /* The machine-mode files' contract (riscv-native/mmode, kernel_mmode.h) */
