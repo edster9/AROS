@@ -1209,6 +1209,13 @@ static void HIDDCompositorQueryPlanes(struct HIDDCompositorData *compdata)
 
     if (compdata->noplanes)
         return;     /* prefs: planes switched off */
+    {
+        struct HIDD_PlaneInfo primary;
+
+        memset(&primary, 0, sizeof(primary));
+        if (HIDD_Display_GetPlaneInfo(compdata->display, 0, &primary, sizeof(primary)))
+            compdata->anyposition = (primary.Flags & PIF_ANY_POSITION) ? TRUE : FALSE;
+    }
     OOP_GetAttr(compdata->display, aHidd_Display_PlaneCount, &count);
     if (count < 2)
         return;     /* only the primary: everything is composed into it, as before */
@@ -3065,11 +3072,20 @@ static BOOL HIDDCompositorNeedsComposition(struct HIDDCompositorData *compdata, 
     if (!(topnode->sbmflags & STACKNODEF_DISPLAYABLE))
         return TRUE;
 
-    HIDDCompositorNodeRect(topnode, &toprect);
-    if ((toprect.MinY > 0) || ((compdata->displayrect.MaxY - compdata->displayrect.MinY + 1) > topnode->dsth))
-        return TRUE;
-    if ((toprect.MinX > 0) || ((compdata->displayrect.MaxX - compdata->displayrect.MinX + 1) > topnode->dstw))
-        return TRUE;
+    /*
+     * A screen that leaves part of the display uncovered (dragged down) needs
+     * what is behind it drawn there. When that is nothing, and the primary can
+     * place the screen by itself, the display just moves it: no blit at all.
+     */
+    if (!(compdata->anyposition && !topnode->scaled && !topnode->n.mln_Succ->mln_Succ
+          && (compdata->backfillhook == &compdata->defaultbackfill)))
+    {
+        HIDDCompositorNodeRect(topnode, &toprect);
+        if ((toprect.MinY > 0) || ((compdata->displayrect.MaxY - compdata->displayrect.MinY + 1) > topnode->dsth))
+            return TRUE;
+        if ((toprect.MinX > 0) || ((compdata->displayrect.MaxX - compdata->displayrect.MinX + 1) > topnode->dstw))
+            return TRUE;
+    }
     if (topnode->sbmflags & COMPF_ALPHA)
         return TRUE;
     if (HIDDCompositorNodeNeedsComposition(compdata, topnode))

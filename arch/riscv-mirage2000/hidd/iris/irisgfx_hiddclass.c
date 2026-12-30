@@ -21,6 +21,7 @@
 #include <hidd/gfx.h>
 #include <oop/oop.h>
 #include <utility/tagitem.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "irisgfx_intern.h"
@@ -427,4 +428,37 @@ OOP_Object *IrisGfxDisplay__Hidd_Display__Show(OOP_Class *cl, OOP_Object *o, str
         IrisBlank();
 
     return msg->bitMap;
+}
+
+/* Iris puts a screen anywhere on the display, with black around it: a screen
+   dragged down is one register write, not a new picture each time. (AROS's
+   compositor still draws the picture when another screen shows behind it.) */
+ULONG IrisGfxDisplay__Hidd_Display__GetPlaneInfo(OOP_Class *cl, OOP_Object *o, struct pHidd_Display_GetPlaneInfo *msg)
+{
+    ULONG len = OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+
+    if (msg->index == 0 && len >= offsetof(struct HIDD_PlaneInfo, Flags) + sizeof(ULONG))
+        msg->info->Flags |= PIF_ANY_POSITION;
+    return len;
+}
+
+/* The bitmap has been moved to where it was asked to go; the compositor then
+   says how far it may go. Uncomposed, the bitmap itself is on show: put it there. */
+BOOL IrisGfxDisplay__Hidd_Display__ViewPortPositionChange(OOP_Class *cl, OOP_Object *o,
+                                                          struct pHidd_Display_ViewPortPositionChange *msg)
+{
+    if (OOP_DoSuperMethod(cl, o, (OOP_Msg)msg))
+        return TRUE;
+    if (OOP_OCLASS(msg->bitMap) == XSD(cl)->bmclass)
+    {
+        struct TagItem tags[] =
+        {
+            { aHidd_BitMap_LeftEdge, *msg->x },
+            { aHidd_BitMap_TopEdge,  *msg->y },
+            { TAG_DONE,              0       }
+        };
+
+        OOP_SetAttrs(msg->bitMap, tags);
+    }
+    return FALSE;
 }

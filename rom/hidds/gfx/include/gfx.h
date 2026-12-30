@@ -709,6 +709,8 @@ enum
 #define PIF_COLORKEY            (1 << PIB_COLORKEY) /* where the primary has the key  */
 #define PIB_HIDE_OBSCURED       4   /* key-less plane partly covered: hide it rather   */
 #define PIF_HIDE_OBSCURED       (1 << PIB_HIDE_OBSCURED) /* than show it on top       */
+#define PIB_ANY_POSITION        5   /* primary: a screen shown at an offset leaves the */
+#define PIF_ANY_POSITION        (1 << PIB_ANY_POSITION) /* rest of the display black  */
 
 #define HIDD_PLANE_SCALE_UNITY  0x10000     /* 16.16 */
 

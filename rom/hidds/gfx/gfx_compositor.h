@@ -194,6 +194,7 @@ struct HIDDCompositorData
     struct HIDD_PlaneState      *commitstates;  /* planecount entries, the set handed to the driver */
     BOOL                        planesknown;
     BOOL                        noplanes;       /* prefs NOPLANES: never use scan-out planes */
+    BOOL                        anyposition;    /* the primary places a lone screen itself (PIF_ANY_POSITION) */
     ULONG                       colorkey;       /* aHidd_Display_ColorKey, 0x00RRGGBB         */
 
     /*
