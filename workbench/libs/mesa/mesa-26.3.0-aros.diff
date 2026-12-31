@@ -662,6 +662,93 @@ diff -ruN mesa-26.3.0/src/gallium/drivers/radeonsi/si_pipe.c mesa-26.3.0.aros/sr
  {
     struct si_screen *sscreen = CALLOC_STRUCT(si_screen);
  
+diff -ruN mesa-26.3.0/src/gallium/drivers/softpipe/sp_context.c mesa-26.3.0.aros/src/gallium/drivers/softpipe/sp_context.c
+--- mesa-26.3.0/src/gallium/drivers/softpipe/sp_context.c	2026-11-09 21:57:02.000000000 +0000
++++ mesa-26.3.0.aros/src/gallium/drivers/softpipe/sp_context.c	2026-12-31 17:35:07.370671276 +0000
+@@ -186,7 +186,7 @@
+ {
+    struct softpipe_screen *sp_screen = softpipe_screen(screen);
+    struct softpipe_context *softpipe = CALLOC_STRUCT(softpipe_context);
+-   uint i, sh;
++   uint i;
+ 
+    util_init_math();
+ 
+@@ -240,14 +240,10 @@
+       softpipe->cbuf_cache[i] = sp_create_tile_cache( &softpipe->pipe );
+    softpipe->zsbuf_cache = sp_create_tile_cache( &softpipe->pipe );
+ 
+-   /* Allocate texture caches */
+-   for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
+-      for (i = 0; i < ARRAY_SIZE(softpipe->tex_cache[0]); i++) {
+-         softpipe->tex_cache[sh][i] = sp_create_tex_tile_cache(&softpipe->pipe);
+-         if (!softpipe->tex_cache[sh][i])
+-            goto fail;
+-      }
+-   }
++   /* The texture caches are created when a sampler view is first bound
++    * (softpipe_set_sampler_views): one for each slot of each shader stage
++    * is some 200 MB.
++    */
+ 
+    softpipe->fs_machine = tgsi_exec_machine_create(MESA_SHADER_FRAGMENT);
+ 
+diff -ruN mesa-26.3.0/src/gallium/drivers/softpipe/sp_flush.c mesa-26.3.0.aros/src/gallium/drivers/softpipe/sp_flush.c
+--- mesa-26.3.0/src/gallium/drivers/softpipe/sp_flush.c	2026-11-09 21:57:02.000000000 +0000
++++ mesa-26.3.0.aros/src/gallium/drivers/softpipe/sp_flush.c	2026-12-31 17:35:07.370671276 +0000
+@@ -58,7 +58,8 @@
+ 
+       for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
+          for (i = 0; i < softpipe->num_sampler_views[sh]; i++) {
+-            sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
++            if (softpipe->tex_cache[sh][i])
++               sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
+          }
+       }
+    }
+@@ -176,7 +177,8 @@
+ 
+    for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
+       for (i = 0; i < softpipe->num_sampler_views[sh]; i++) {
+-         sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
++         if (softpipe->tex_cache[sh][i])
++            sp_flush_tex_tile_cache(softpipe->tex_cache[sh][i]);
+       }
+    }
+ 
+diff -ruN mesa-26.3.0/src/gallium/drivers/softpipe/sp_state_sampler.c mesa-26.3.0.aros/src/gallium/drivers/softpipe/sp_state_sampler.c
+--- mesa-26.3.0/src/gallium/drivers/softpipe/sp_state_sampler.c	2026-11-09 21:57:02.000000000 +0000
++++ mesa-26.3.0.aros/src/gallium/drivers/softpipe/sp_state_sampler.c	2026-12-31 17:35:07.370671276 +0000
+@@ -118,9 +118,14 @@
+          &softpipe->tgsi.sampler[shader]->sp_sview[start + i];
+       struct pipe_sampler_view **pview = &softpipe->sampler_views[shader][start + i];
+ 
+-      pipe_sampler_view_reference(pview, views[i]);
+-      sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
+-                                         views[i]);
++      struct softpipe_tex_tile_cache **cache = &softpipe->tex_cache[shader][start + i];
++
++      if (views[i] && !*cache)
++         *cache = sp_create_tex_tile_cache(pipe);
++      /* no memory for the cache: nothing is bound */
++      pipe_sampler_view_reference(pview, *cache ? views[i] : NULL);
++      if (*cache)
++         sp_tex_tile_cache_set_sampler_view(*cache, views[i]);
+       /*
+        * We don't really have variants, however some bits are different per shader,
+        * so just copy?
+@@ -139,8 +144,9 @@
+    for (; i < num + unbind_num_trailing_slots; i++) {
+       struct pipe_sampler_view **pview = &softpipe->sampler_views[shader][start + i];
+       pipe_sampler_view_reference(pview, NULL);
+-      sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
+-                                         NULL);
++      if (softpipe->tex_cache[shader][start + i])
++         sp_tex_tile_cache_set_sampler_view(softpipe->tex_cache[shader][start + i],
++                                            NULL);
+    }
+ 
+ 
 diff -ruN mesa-26.3.0/src/gallium/drivers/svga/svgadump/svga_shader.h mesa-26.3.0.aros/src/gallium/drivers/svga/svgadump/svga_shader.h
 --- mesa-26.3.0/src/gallium/drivers/svga/svgadump/svga_shader.h	2026-11-09 21:57:02.000000000 +0000
 +++ mesa-26.3.0.aros/src/gallium/drivers/svga/svgadump/svga_shader.h	2026-12-07 12:28:42.028965087 +0000
