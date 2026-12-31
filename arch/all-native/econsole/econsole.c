@@ -30,6 +30,8 @@
  * ECON:          - interactive file, accesing the Exec/Raw* functions
  * ECON:AROS.boot - synthetic file, to allow AROS to boot from ECON:
  *                  as a last resort.
+ * ECON:file      - synthetic file: what the other end of the line sends, as
+ *                  hexadecimal digits (Copy ECON:file SYS:somewhere DIRECT)
  */
 static void replyPkt(struct DosPacket *dp)
 {
@@ -119,6 +121,102 @@ SIPTR Raw_ExamineFH(struct FileInfoBlock *fib, SIPTR *errcode)
     return DOSTRUE;
 }
     
+/*
+ * A file from the other end of the line. The first read says "[file]" and takes
+ * all of it into memory: its size in 8 digits, its bytes, and the sum of them in
+ * 8 digits, all hexadecimal. (Digits, because the raw input may give meanings to
+ * control characters; all at once, because the line doesn't wait while the bytes
+ * are written somewhere.)
+ */
+static UBYTE *file_data;
+static ULONG file_size, file_at;
+static BOOL file_done;
+
+static LONG file_digits(int digits)
+{
+    ULONG v = 0;
+
+    while (digits > 0) {
+        ULONG tries = 0;
+        LONG c;
+
+        while ((c = RawMayGetChar()) < 0)
+            if (++tries > 20000000)     /* some seconds: nothing comes any more */
+                return -1;
+        if (c >= '0' && c <= '9')
+            c -= '0';
+        else if (c >= 'a' && c <= 'f')
+            c -= 'a' - 10;
+        else
+            continue;
+        v = v << 4 | c;
+        digits--;
+    }
+    return v;
+}
+
+static SIPTR File_Read(APTR buff, SIPTR len, SIPTR *err)
+{
+    *err = 0;
+    if (!file_data && !file_done) {
+        ULONG i, sum = 0;
+        BYTE pri = SetTaskPri(FindTask(NULL), 21);
+        BOOL ok = FALSE;
+
+        RawPutChar('[');
+        RawPutChar('f');
+        RawPutChar('i');
+        RawPutChar('l');
+        RawPutChar('e');
+        RawPutChar(']');
+        file_size = file_digits(8);
+        file_at = 0;
+        if (file_size < 0x10000000 && (file_data = AllocVec(file_size + 1, MEMF_ANY))) {
+            for (i = 0; i < file_size; i++) {
+                LONG v = file_digits(2);
+
+                if (v < 0)
+                    break;
+                file_data[i] = v;
+                sum += v;
+            }
+            ok = i == file_size && file_digits(8) == sum;
+        }
+        SetTaskPri(FindTask(NULL), pri);
+        if (!ok) {
+            FreeVec(file_data);
+            file_data = NULL;
+            *err = ERROR_BAD_NUMBER;
+            return -1;
+        }
+    }
+    if (!file_data) {
+        file_done = FALSE;              /* the end was read: the next one can come */
+        return 0;
+    }
+    if (len > file_size - file_at)
+        len = file_size - file_at;
+    CopyMem(file_data + file_at, buff, len);
+    file_at += len;
+    if (file_at == file_size) {
+        FreeVec(file_data);
+        file_data = NULL;
+        file_done = TRUE;
+    }
+    return len;
+}
+
+static SIPTR File_ExamineFH(struct FileInfoBlock *fib, SIPTR *errcode)
+{
+    memset(fib, 0, sizeof(*fib));
+    fib->fib_FileName[0] = 4;
+    CopyMem("file", &fib->fib_FileName[1], 5);
+    fib->fib_Protection = 0;
+
+    *errcode = 0;
+    return DOSTRUE;
+}
+
 CONST UBYTE CONST Boot_Data[] = AROS_CPU;
 
 SIPTR Boot_Read(APTR buff, SIPTR len, SIPTR *err)
@@ -163,6 +261,10 @@ const struct econsole_file econsole_files[] = {
    { .ef_Name = "AROS.boot", .ef_Interactive = FALSE,
      .ef_Read = Boot_Read, .ef_Write = Boot_Write,
      .ef_ExamineFH = Boot_ExamineFH
+   },
+   { .ef_Name = "file", .ef_Interactive = FALSE,
+     .ef_Read = File_Read, .ef_Write = Boot_Write,
+     .ef_ExamineFH = File_ExamineFH
    },
 };
 
