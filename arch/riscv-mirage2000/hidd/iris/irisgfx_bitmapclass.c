@@ -65,9 +65,9 @@ void IrisUpdateRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG
 
     if (!data->chip)
     {
-        /* Iris reads the bitmap itself: write the cache back. A big rectangle has more
-           lines than the cache: then all of the cache, whatever it holds. */
-        if ((words * 4 / DCACHE_LINE + 1) * (ULONG)h >= DCACHE_SIZE / DCACHE_LINE)
+        /* Iris reads the bitmap itself: write the cache back. For more than a few lines
+           all of it, whatever it holds: that's one command, and nothing is forgotten. */
+        if ((words * 4 / DCACHE_LINE + 1) * (ULONG)h >= DCACHE_CLEAN_ALL)
             dcache_clean_all();
         else
             for (; h > 0; h--, first += data->bytesperrow)
@@ -213,6 +213,7 @@ OOP_Object *IrisGfxBM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New 
         data->dispheight  = vdisp;
         data->scalex      = IRIS_WIDTH / hdisp;
         data->scaley      = IRIS_HEIGHT / vdisp;
+        data->pixfmt      = pf;
         data->haspalette  = (model == vHidd_ColorModel_Palette);
 
         /* AROS draws in the base class's buffer; Iris shows it, or a copy of it in chip RAM. */
@@ -339,3 +340,25 @@ BOOL IrisGfxBM__Hidd_BitMap__SetColors(OOP_Class *cl, OOP_Object *o, struct pHid
     return TRUE;
 }
 
+
+/* ---------------------------------------------------------------- */
+/* Drawing: Bella's if she can, the CPU's (the base class) if not     */
+/* ---------------------------------------------------------------- */
+
+#define BELLA_METHOD(class, method, msgtype)                                                    \
+VOID class ## __Hidd_BitMap__ ## method(OOP_Class *cl, OOP_Object *o, struct msgtype *msg)     \
+{                                                                                               \
+    if (!Bella ## method(cl, o, msg))                                                           \
+        OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);                                                 \
+}
+
+BELLA_METHOD(IrisGfxBM, FillRect, pHidd_BitMap_DrawRect)
+BELLA_METHOD(IrisGfxBM, PutTemplate, pHidd_BitMap_PutTemplate)
+BELLA_METHOD(IrisGfxBM, PutPattern, pHidd_BitMap_PutPattern)
+BELLA_METHOD(IrisGfxBM, PutImage, pHidd_BitMap_PutImage)
+
+/* The same for bitmaps that aren't screens (a window drawn first and shown then) */
+BELLA_METHOD(IrisGfxMemBM, FillRect, pHidd_BitMap_DrawRect)
+BELLA_METHOD(IrisGfxMemBM, PutTemplate, pHidd_BitMap_PutTemplate)
+BELLA_METHOD(IrisGfxMemBM, PutPattern, pHidd_BitMap_PutPattern)
+BELLA_METHOD(IrisGfxMemBM, PutImage, pHidd_BitMap_PutImage)

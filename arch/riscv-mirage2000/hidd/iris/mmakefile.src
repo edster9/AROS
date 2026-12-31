@@ -8,7 +8,8 @@ include $(SRCDIR)/config/aros.cfg
 FILES := \
     irisgfx_init \
     irisgfx_hiddclass \
-    irisgfx_bitmapclass
+    irisgfx_bitmapclass \
+    irisgfx_bella
 
 USER_LDFLAGS := -static
 USER_CPPFLAGS := -D__OOP_NOATTRBASES__

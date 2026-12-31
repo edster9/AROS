@@ -238,7 +238,9 @@ void BltTemplateBasedText(struct RastPort *rp, CONST_STRPTR text, ULONG len,
         raster = rp->TmpRas->RasPtr;
     else
     {
-        raster = AllocRaster(raswidth, rasheight);
+        /* Chip RAM only for a bitmap that the Amiga's blitter could draw in: the glyphs
+           are put together here byte by byte, and elsewhere chip RAM can be very slow. */
+        raster = AllocMem(rassize, GetBitMapAttr(rp->BitMap, BMA_DEPTH) > 8 ? MEMF_ANY : MEMF_CHIP);
         allocated = raster != NULL;
     }
 
@@ -496,9 +498,9 @@ void BltTemplateBasedText(struct RastPort *rp, CONST_STRPTR text, ULONG len,
                     rasheight);
 
         if (allocated)
-            FreeRaster(raster, raswidth, rasheight);
+            FreeMem(raster, rassize);
 
-    } /* if ((raster = AllocRaster(raswidth, rasheight))) */
+    } /* if (raster) */
 
     Move(rp, rp->cp_x + te.te_Width, rp->cp_y);
 

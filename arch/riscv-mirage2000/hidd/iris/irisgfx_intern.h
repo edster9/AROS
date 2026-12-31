@@ -66,14 +66,57 @@ static inline ULONG iris_read(ULONG reg)
  * drawing, the cache's changed lines have to be written back. The cache commands
  * are two CSRs: an address, and what to do.
  */
+/*
+ * Bella, the blitter (rtl/bella/bella.v). A job: all the registers it uses, GO last.
+ */
+#define BELLA_REGS          0xEF060000UL
+#define BELLA_MEMORY        0x10000000UL    /* she reaches this much of main memory */
+#define BELLA_STATUS        0x00            /* bit 0 BUSY, bits 7:4 FREE places in her queue */
+#define BELLA_ID            0x0C
+#define BELLA_DST           0x40            /* the first row's first byte */
+#define BELLA_STRIDES       0x44            /* from a row to the next, signed: bits 15:0 DST's, 31:16 SRC's */
+#define BELLA_SIZE          0x48            /* bits 11:0 width in pixels, 27:16 height */
+#define BELLA_SRC           0x4C
+#define BELLA_COLOR         0x50            /* pixels, repeated to 32 bits */
+#define BELLA_BACK          0x54
+#define BELLA_MASK          0x58            /* one bit a pixel, the leftmost in a byte's bit 7 */
+#define BELLA_MASKING       0x5C            /* bits 15:0 the mask's stride, 19:16 pixels to skip; a pattern: */
+                                            /* 22:20 its first row, 25:24 log2 of its rows */
+#define BELLA_PATTERN(i)    (0x60 + 4 * (i))    /* two rows of 16 pixels each, the first in bits 15:0 */
+#define BELLA_GO            0x74
+
+#define BELLA_ID_VALUE      0x42454C4CUL    /* "BELL" */
+#define BELLA_BUSY          (1UL << 0)
+#define BELLA_FREE(st)      (((st) >> 4) & 15)
+#define BELLA_PLACES        7
+#define BELLA_GO_SOURCE     (1UL << 0)      /* pixels from SRC (else COLOR) */
+#define BELLA_GO_MASK       (1UL << 1)      /* only where the mask in memory has a 1 */
+#define BELLA_GO_PATTERN    (2UL << 1)      /* ... or the pattern */
+#define BELLA_GO_OPAQUE     (1UL << 3)      /* BACK where it has a 0 */
+#define BELLA_GO_INVERT     (1UL << 4)
+#define BELLA_GO_BYTES(l)   ((ULONG)(l) << 5)   /* log2 of the bytes a pixel */
+
 #define DCACHE_SIZE         32768
 #define DCACHE_LINE         32
+#define DCACHE_CLEAN_ALL    64              /* from this many lines on, writing all of it back is quicker (1.3 us) */
 #define CCTL_L1D_VA_WB      1               /* write the line at this address back */
+#define CCTL_L1D_VA_WBINVAL 2               /* ... and forget it */
+#define CCTL_L1D_WBINVAL_ALL 6              /* write everything back and forget it */
 #define CCTL_L1D_WB_ALL     7               /* write everything back (nothing is forgotten) */
+
+static inline void dcache_line(ULONG addr, ULONG command)
+{
+    __asm__ volatile("csrw 0x7cb, %0\n\tcsrw 0x7cc, %1" : : "r"(addr), "r"(command) : "memory");
+}
 
 static inline void dcache_clean_line(ULONG addr)
 {
-    __asm__ volatile("csrw 0x7cb, %0\n\tcsrw 0x7cc, %1" : : "r"(addr), "r"(CCTL_L1D_VA_WB) : "memory");
+    dcache_line(addr, CCTL_L1D_VA_WB);
+}
+
+static inline void dcache_clean_forget_all(void)
+{
+    __asm__ volatile("csrw 0x7cc, %0" : : "r"(CCTL_L1D_WBINVAL_ALL) : "memory");
 }
 
 static inline void dcache_clean_all(void)
@@ -88,7 +131,8 @@ struct IrisGfx_staticdata
     OOP_Class               *basebm;        /* the base bitmap class, for CreateObject */
     OOP_Class               *gfxclass;
     OOP_Class               *displayclass;
-    OOP_Class               *bmclass;
+    OOP_Class               *bmclass;       /* screens */
+    OOP_Class               *membmclass;    /* the bitmaps programs draw in before they show */
     OOP_Object              *gfxhidd;
     OOP_Object              *display;
     OOP_Object              *visible;       /* the bitmap on show */
@@ -103,6 +147,7 @@ struct IrisGfx_staticdata
     UBYTE                   scalex, scaley;     /* the shown screen's scale */
 
     UBYTE                   mainmem;            /* this Iris shows screens straight from main memory */
+    UBYTE                   bella;              /* the blitter is there (and screens are in main memory) */
 };
 
 struct IrisGfxBase
@@ -136,6 +181,20 @@ struct IrisGfxBitMapData
     LONG        xoffset, yoffset;   /* where the bitmap sits on the display (screen dragging) */
     ULONG       palette[256];   /* 0x00RRGGBB, loaded into Iris while on show */
     BOOL        haspalette;
+    OOP_Object  *pixfmt;
+};
+
+struct IrisGfxMemBMData
+{
+    int unused;
+};
+
+/* What Bella has to know of a bitmap */
+struct BellaBitMap
+{
+    UBYTE       *pixels;
+    ULONG       bytesperrow, bytesperpix;
+    OOP_Object  *pixfmt;
 };
 
 #define XSD(cl) (&((struct IrisGfxBase *)cl->UserData)->xsd)
@@ -165,6 +224,12 @@ struct IrisGfxBitMapData
 void IrisShowBitMap(struct IrisGfx_staticdata *xsd, struct IrisGfxBitMapData *data);
 void IrisBlank(void);
 void IrisUpdateRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG h);
+/* irisgfx_bella.c: TRUE if she has drawn it */
+BOOL BellaPresent(void);
+BOOL BellaFillRect(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_DrawRect *msg);
+BOOL BellaPutTemplate(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutTemplate *msg);
+BOOL BellaPutPattern(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutPattern *msg);
+BOOL BellaPutImage(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutImage *msg);
 /* irisgfx_hiddclass.c */
 void IrisPlaceCursor(struct IrisGfx_staticdata *xsd);
 

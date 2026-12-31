@@ -381,12 +381,12 @@ OOP_Object *IrisGfxDisplay__Hidd_Display__CreateObject(OOP_Class *cl, OOP_Object
     {
         OOP_Object *friend = (OOP_Object *)GetTagData(aHidd_BitMap_Friend, 0, msg->attrList);
 
-        if (friend && OOP_OCLASS(friend) == XSD(cl)->bmclass)
+        if (friend && (OOP_OCLASS(friend) == XSD(cl)->bmclass || OOP_OCLASS(friend) == XSD(cl)->membmclass))
         {
             struct TagItem tags[] =
             {
-                { aHidd_BitMap_ClassID, (IPTR)CLID_Hidd_ChunkyBM },
-                { TAG_MORE,             (IPTR)msg->attrList      }
+                { aHidd_BitMap_ClassPtr, (IPTR)XSD(cl)->membmclass },
+                { TAG_MORE,              (IPTR)msg->attrList       }
             };
             struct pHidd_Display_CreateObject p;
 
