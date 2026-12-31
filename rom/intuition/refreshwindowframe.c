@@ -68,6 +68,136 @@ void clipbordergadgets(struct Region *region,struct Window *w,struct IntuitionBa
     AROS_LIBFUNC_EXIT
 } /* RefreshWindowFrame */
 
+/*
+    A frame is drawn in many pieces: the border, over everything that was there, and then
+    each gadget on top of it. On the screen that flickers, and most while a window is
+    being sized. So it's drawn in a bitmap as big as the screen, at the same place, and
+    then copied to the screen at once. The layer is locked all the while: whoever draws in
+    it takes the RastPort's bitmap when they have the lock.
+*/
+struct FrameDrawing
+{
+    struct BitMap   *shown;                 /* the screen's (NULL: the frame is drawn there) */
+    struct BitMap   *buffer;
+    struct Rectangle part[4];               /* what may be drawn, on the screen */
+    WORD             parts;
+};
+
+/* Is a gadget that's about to be drawn outside the border? Then the whole window may change. */
+static BOOL gadgets_inside(struct Window *window)
+{
+    struct Gadget *gad;
+
+    for (gad = window->FirstGadget; gad; gad = gad->NextGadget)
+        if (!(gad->GadgetType & GTYP_SYSGADGET) &&
+            !(gad->Activation & (GACT_RIGHTBORDER | GACT_LEFTBORDER | GACT_TOPBORDER | GACT_BOTTOMBORDER)))
+            return TRUE;
+    return FALSE;
+}
+
+static void frame_part(struct FrameDrawing *f, struct Window *window, WORD x, WORD y, WORD w, WORD h,
+                       struct GfxBase *GfxBase)
+{
+    struct Rectangle *r = &f->part[f->parts];
+    struct Rectangle *l = &window->BorderRPort->Layer->bounds;
+    WORD maxx = GetBitMapAttr(f->shown, BMA_WIDTH) - 1, maxy = GetBitMapAttr(f->shown, BMA_HEIGHT) - 1;
+
+    r->MinX = l->MinX + x;
+    r->MinY = l->MinY + y;
+    r->MaxX = r->MinX + w - 1;
+    r->MaxY = r->MinY + h - 1;
+    if (r->MinX < 0) r->MinX = 0;
+    if (r->MinY < 0) r->MinY = 0;
+    if (r->MaxX > maxx) r->MaxX = maxx;
+    if (r->MaxY > maxy) r->MaxY = maxy;
+    if (r->MinX <= r->MaxX && r->MinY <= r->MaxY)
+        f->parts++;
+}
+
+/* Copy the parts of the frame that can be seen */
+static void copy_frame(struct FrameDrawing *f, struct Layer *layer, struct BitMap *from, struct BitMap *to,
+                       struct GfxBase *GfxBase)
+{
+    struct ClipRect *cr;
+    WORD i;
+
+    for (cr = layer->ClipRect; cr; cr = cr->Next)
+    {
+        if (cr->lobs)
+            continue;
+        for (i = 0; i < f->parts; i++)
+        {
+            struct Rectangle r = f->part[i];
+
+            if (r.MinX < cr->bounds.MinX) r.MinX = cr->bounds.MinX;
+            if (r.MinY < cr->bounds.MinY) r.MinY = cr->bounds.MinY;
+            if (r.MaxX > cr->bounds.MaxX) r.MaxX = cr->bounds.MaxX;
+            if (r.MaxY > cr->bounds.MaxY) r.MaxY = cr->bounds.MaxY;
+            if (r.MinX <= r.MaxX && r.MinY <= r.MaxY)
+                BltBitMap(from, r.MinX, r.MinY, to, r.MinX, r.MinY,
+                          r.MaxX - r.MinX + 1, r.MaxY - r.MinY + 1, 0xC0, 0xFF, NULL);
+        }
+    }
+}
+
+/* From now on, what's drawn in the window's layer goes into the buffer. (The layer is locked.) */
+static void begin_frame(struct FrameDrawing *f, struct Window *window, LONG mustbe, struct IntuitionBase *IntuitionBase)
+{
+    struct GfxBase *GfxBase = GetPrivIBase(IntuitionBase)->GfxBase;
+    struct IntScreen *scr = IS(window->WScreen);
+    struct RastPort *rp = window->BorderRPort;
+    WORD w = window->Width, h = window->Height, top = window->BorderTop, bottom = window->BorderBottom;
+
+    f->shown = NULL;
+    if (!rp->Layer || rp->BitMap != window->WScreen->RastPort.BitMap || rp->Layer->SuperBitMap || scr->NoFrameBuffer)
+        return;
+    if (!scr->FrameBuffer)
+    {
+        struct BitMap *bm = rp->BitMap;
+
+        scr->FrameBuffer = AllocBitMap(GetBitMapAttr(bm, BMA_WIDTH), GetBitMapAttr(bm, BMA_HEIGHT),
+                                       GetBitMapAttr(bm, BMA_DEPTH), BMF_MINPLANES, bm);
+        if (!scr->FrameBuffer)
+        {
+            scr->NoFrameBuffer = TRUE;
+            return;
+        }
+    }
+    f->shown  = rp->BitMap;
+    f->buffer = scr->FrameBuffer;
+    f->parts  = 0;
+    if (mustbe != REFRESHGAD_TOPBORDER && mustbe != REFRESHGAD_BORDER && gadgets_inside(window))
+        frame_part(f, window, 0, 0, w, h, GfxBase);
+    else
+    {
+        frame_part(f, window, 0, 0, w, top, GfxBase);
+        if (mustbe != REFRESHGAD_TOPBORDER)
+        {
+            frame_part(f, window, 0, top, window->BorderLeft, h - top - bottom, GfxBase);
+            frame_part(f, window, w - window->BorderRight, top, window->BorderRight, h - top - bottom, GfxBase);
+            frame_part(f, window, 0, h - bottom, w, bottom, GfxBase);
+        }
+    }
+    copy_frame(f, rp->Layer, f->shown, f->buffer, GfxBase);      /* (not every pixel is drawn anew) */
+    rp->BitMap = f->buffer;
+    if (window->RPort != rp && window->RPort->Layer == rp->Layer)
+        window->RPort->BitMap = f->buffer;
+}
+
+/* The frame is finished: show it */
+static void end_frame(struct FrameDrawing *f, struct Window *window, struct IntuitionBase *IntuitionBase)
+{
+    struct GfxBase *GfxBase = GetPrivIBase(IntuitionBase)->GfxBase;
+    struct RastPort *rp = window->BorderRPort;
+
+    if (!f->shown)
+        return;
+    rp->BitMap = f->shown;
+    if (window->RPort != rp && window->RPort->Layer == rp->Layer)
+        window->RPort->BitMap = f->shown;
+    copy_frame(f, rp->Layer, f->buffer, f->shown, GfxBase);
+}
+
 VOID int_RefreshWindowFrame(struct Window *window,
                             LONG mustbe, LONG mustnotbe, LONG mode,
                             struct IntuitionBase *IntuitionBase)
@@ -83,6 +213,7 @@ VOID int_RefreshWindowFrame(struct Window *window,
 #endif
 
     WORD             old_scroll_x, old_scroll_y;
+    struct FrameDrawing frame;
 
     if (!(window->Flags & WFLG_BORDERLESS))
     {
@@ -134,6 +265,7 @@ VOID int_RefreshWindowFrame(struct Window *window,
             old_clipregion = InstallClipRegion(rp->Layer, NULL);
         #endif
 
+            begin_frame(&frame, window, mustbe, IntuitionBase);
             {
                 struct wdpDrawWinBorder  msg;
 
@@ -181,6 +313,7 @@ VOID int_RefreshWindowFrame(struct Window *window,
                              IntuitionBase);
         #endif
 
+            end_frame(&frame, window, IntuitionBase);
             InstallClipRegion(rp->Layer,old_clipregion);
 
         #ifdef GADGETCLIPPING

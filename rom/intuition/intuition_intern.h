@@ -727,6 +727,8 @@ struct IntScreen
     /* Private fields */
     struct HashNode          hashnode;
     struct IntDrawInfo       DInfo;
+    struct BitMap           *FrameBuffer;       /* window frames are drawn here first (NULL: none yet) */
+    BOOL                     NoFrameBuffer;     /* ... there was no memory for it */
     ULONG                    realdepth;
     struct TTextAttr         textattr;
     ULONG                    textattrtags[3];

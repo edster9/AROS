@@ -240,6 +240,9 @@ static VOID int_closescreen(struct CloseScreenActionMsg *msg,
     ReadPixel(&screen->RastPort,0,0);
 
     /* Free the screen's bitmap */
+    if (IS(screen)->FrameBuffer)
+        FreeBitMap(IS(screen)->FrameBuffer);
+
     if (IS(screen)->AllocatedBitMap)
     {
         FreeBitMap(IS(screen)->AllocatedBitMap);
