@@ -728,6 +728,14 @@ D(bug("]\n"));
         data->iwd_Screen                                = _newIconWin__Screen;
         data->iwd_Title                                 = _newIconWin__Title;
 
+        if (!isRoot)
+        {
+            /* The name we were given may be gone soon (it can be part of a message) */
+            strlcpy(data->iwd_DirectoryPath, _newIconWin__Title, sizeof(data->iwd_DirectoryPath));
+            data->iwd_Title = data->iwd_DirectoryPath;
+            SET(self, MUIA_Window_Title, (IPTR)data->iwd_Title);
+        }
+
         data->iwd_RootViewObj                           = _newIconWin__RootViewObj;
         data->iwd_IconListObj                           = _newIconWin__IconListObj;
 
