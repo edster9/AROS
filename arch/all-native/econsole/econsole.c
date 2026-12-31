@@ -9,6 +9,7 @@
 #include <aros/asmcall.h>
 #include <dos/dosextens.h>
 #include <dos/stdio.h>
+#include <devices/timer.h>
 
 #include <exec/resident.h>
 #include <graphics/modeid.h>
@@ -57,14 +58,33 @@ SIPTR Raw_Read(APTR buff, SIPTR len, SIPTR *err)
 {
     SIPTR actual = 0;
     UBYTE *cp = buff;
-    /* Asking again and again must not keep the other tasks from their work */
-    BYTE pri = SetTaskPri(FindTask(NULL), -20);
+    struct MsgPort *port = CreateMsgPort();
+    struct timerequest *io = (struct timerequest *)CreateIORequest(port, sizeof(*io));
+    BYTE pri;
+
+    if (io && OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)io, 0)) {
+        DeleteIORequest((struct IORequest *)io);
+        io = NULL;
+    }
+    /*
+     * Nothing says when a character comes, so ask again and again. With the
+     * timer: 100 times a second, ahead of the programs, so that the console
+     * still answers when one of them never rests. Without it: all the time, and
+     * then it must not keep the other tasks from their work.
+     */
+    pri = SetTaskPri(FindTask(NULL), io ? 5 : -20);
 
     D(bug("%s: buff=%p, len=%d\n", __func__, buff, len));
     while (actual < len) {
         LONG c = RawMayGetChar();
         if (c < 0) {
-            Reschedule();
+            if (io) {
+                io->tr_node.io_Command = TR_ADDREQUEST;
+                io->tr_time.tv_secs = 0;
+                io->tr_time.tv_micro = 10000;
+                DoIO((struct IORequest *)io);
+            } else
+                Reschedule();
             continue;
         }
 
@@ -94,6 +114,11 @@ SIPTR Raw_Read(APTR buff, SIPTR len, SIPTR *err)
     }
 
     SetTaskPri(FindTask(NULL), pri);
+    if (io) {
+        CloseDevice((struct IORequest *)io);
+        DeleteIORequest((struct IORequest *)io);
+    }
+    DeleteMsgPort(port);
     *err = 0;
     return actual;
 }
