@@ -51,7 +51,7 @@
 
 /************************************************************************************/
 
-UBYTE version[] = "$VER: Opaque 0.7 (18.11.2026)";
+UBYTE version[] = "$VER: Opaque 0.8 (31.12.2026)";
 
 #define ARG_TEMPLATE "CX_PRIORITY=PRI/N/K"
 
@@ -642,6 +642,40 @@ static BOOL SizePending(struct Window *win)
 
 /************************************************************************************/
 
+/* Wait until the monitor's beam is below the window, where it is and where it goes */
+static void WaitBeam(void)
+{
+    struct Window *win = actionwin;
+    struct ViewPort part;
+    LONG bottom = 0, moved;
+    ULONG lock = LockIBase(0);
+
+    if (win && WindowIsOpen(win))
+    {
+        struct Screen *scr = win->WScreen;
+
+        InitVPort(&part);
+        part.DyOffset = scr->ViewPort.DyOffset;
+        bottom = win->TopEdge + win->Height;
+        moved = (actiontype == ACTIONTYPE_DRAGGING) ? scr->MouseY - winoffy + win->Height : scr->MouseY + 1;
+        if (moved > bottom)
+            bottom = moved;
+        if (bottom > scr->Height)
+            bottom = scr->Height;
+    }
+    UnlockIBase(lock);
+
+    if (bottom > 0)
+    {
+        part.DHeight = bottom;
+        WaitBOVP(&part);
+    }
+    else
+        WaitTOF();
+}
+
+/************************************************************************************/
+
 /* Move or resize the window to where the pointer is. Returns TRUE when the
    request was put off and has to be tried again. */
 static BOOL HandleAction(void)
@@ -771,13 +805,13 @@ static void HandleAll(void)
         if (sigs & cxmask) HandleCx();
         if (sigs & actionmask)
         {
-            /* "Action" == window moving or resizing */
+            /* "Action" == window moving or resizing. One per frame, when the beam
+               has just left the window: it's in its new place before the beam is
+               back. The step goes to where the pointer is by then; mouse events
+               that arrive later set the signal again, so the last position is
+               never lost. */
+            WaitBeam();
             if (HandleAction()) Signal(maintask, actionmask);
-
-            /* One move or resize per frame. Mouse events that arrive during the
-               wait set the signal again, and the next pass takes the pointer
-               position of that moment, so the last position is never lost. */
-            WaitTOF();
         }
         if (sigs & icontrolmask) HandleIControl();
         if (sigs & SIGBREAKF_CTRL_C) quitme = TRUE;

@@ -1,0 +1,14 @@
+include $(SRCDIR)/config/aros.cfg
+
+# graphics.library's functions that ask where the monitor's beam is: Iris knows
+
+#MM kernel-graphics-mirage2000-riscv : kernel-graphics-includes
+
+USER_INCLUDES := -I$(SRCDIR)/rom/graphics
+
+%build_archspecific \
+  mainmmake=kernel-graphics maindir=rom/graphics arch=mirage2000-riscv \
+  files="vbeampos waitbovp" \
+  modname=graphics
+
+%common

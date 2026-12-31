@@ -176,6 +176,13 @@ static uint32_t krnFDTSize(const void *fdt)
 
 /* ---------------------------------------------------------------- */
 
+/* The 100 Hz tick */
+static void m2kTimerTick(struct ExceptionContext *ctx)
+{
+    m2kPLICRescue();
+    krnTimerTick(ctx);
+}
+
 static struct TagItem *krnPrepareBootTags(void *fdt, const char *cmdline)
 {
     struct TagItem *tag = BootTags;
@@ -222,7 +229,7 @@ void __attribute__((noreturn)) kernel_cstart(unsigned long hartid, void *fdt,
 
     /* Before anything can read the time (krnRVIdleWait, the tick) */
     __riscv_arosintern.RVI_TimebaseFreq = M2K_TIMEBASE_HZ;
-    __riscv_arosintern.RVI_TimerTick = krnTimerTick;
+    __riscv_arosintern.RVI_TimerTick = m2kTimerTick;
     __riscv_arosintern.RVI_ReadTime = krnReadTimeHook;    /* no time CSR: the PLMT */
 
     cmdline = krnFDTBootArgs(fdt);
@@ -253,8 +260,10 @@ void __attribute__((noreturn)) kernel_cstart(unsigned long hartid, void *fdt,
     if (streq(cmdline, m2kCmdLineProfile))
         __riscv_arosintern.RVI_TimerTick = m2kProfileTick;
 
-    /* The 100 Hz tick, and M-mode interrupt delivery */
+    /* The 100 Hz tick, our chips' interrupts, and M-mode interrupt delivery */
     krnTimerInit(M2K_TIMEBASE_HZ, 100);
+    __riscv_arosintern.RVI_ExternalIRQ = m2kExternalIRQ;
+    m2kPLICInit();
     csr_set(RV_CSR_STATUS, RV_STATUS_IE);
 
     msg = krnPrepareBootTags(fdt, cmdline);

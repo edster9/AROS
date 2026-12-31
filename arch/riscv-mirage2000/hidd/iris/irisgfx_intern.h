@@ -35,6 +35,12 @@
 #define IRIS_POS            0x010           /* bits 11:0 x, 26:16 y on the 1080p picture */
 #define IRIS_SCALE          0x014           /* bits 3:0 across, 19:16 down */
 #define IRIS_BORDER         0x018           /* 0x00RRGGBB */
+#define IRIS_BEAM           0x01C           /* bits 11:0 x, 26:16 y: where the monitor's beam is */
+#define IRIS_STATUS         0x024           /* bit 0 VBLANK: a picture is finished (write 1 to clear) */
+#define IRIS_IRQEN          0x028           /* bit 0: ... raises the interrupt line */
+#define IRIS_VBLANK         (1UL << 0)
+#define IRIS_IRQ            0               /* its line, for KrnAddIRQHandler() */
+#define IRIS_PICTURE_HZ     60
 #define IRIS_CURSOR_POS     0x040           /* bits 11:0 x, 26:16 y: the top-left corner, in 1080p pixels */
 #define IRIS_CURSOR_CTRL    0x044           /* bit 0 VISIBLE, bits 11:8 SCALE */
 #define IRIS_CURSOR_COLOR(i) (0x044 + 4 * (i))  /* i = 1..3, 0x00RRGGBB; 0 is transparent */
@@ -49,6 +55,7 @@
 
 #define IRIS_WIDTH          1920            /* the picture Iris always sends */
 #define IRIS_HEIGHT         1080
+#define IRIS_LINES          1125            /* ... with the gap between two pictures */
 
 static inline void iris_write(ULONG reg, ULONG value)
 {
@@ -148,6 +155,7 @@ struct IrisGfx_staticdata
 
     UBYTE                   mainmem;            /* this Iris shows screens straight from main memory */
     UBYTE                   bella;              /* the blitter is there (and screens are in main memory) */
+    UBYTE                   vblank;             /* the pictures drive graphics.library's top-of-frame server */
 };
 
 struct IrisGfxBase

@@ -71,6 +71,7 @@ extern "C" {
 /* mie interrupt-enable bits */
 #define MIE_MSIE            0x00000008UL /* Machine software (IPI)    */
 #define MIE_MTIE            0x00000080UL /* Machine timer             */
+#define MIE_MEIE            0x00000800UL /* Machine external          */
 
 /* mip interrupt-pending bits */
 #define MIP_MTIP            0x00000080UL /* Machine timer             */

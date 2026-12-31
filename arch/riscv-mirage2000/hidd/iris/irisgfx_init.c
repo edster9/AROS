@@ -10,10 +10,14 @@
 
 #include <proto/exec.h>
 #include <proto/graphics.h>
+#include <proto/kernel.h>
 #include <proto/oop.h>
 #include <exec/memory.h>
 #include <graphics/driver.h>
 #include <graphics/gfxbase.h>
+#include <exec/interrupts.h>
+#include <hardware/intbits.h>
+#include <aros/kernel.h>
 #include <hidd/gfx.h>
 #include <oop/oop.h>
 #include <aros/symbolsets.h>
@@ -61,10 +65,38 @@ static const STRPTR interfaces[ATTRBASES_NUM] =
     IID_Hidd_ColorMap
 };
 
+/*
+ * Iris has finished a picture: the beam is below the last line. WaitTOF() and the
+ * double buffers wait for that. graphics.library has a server for it on
+ * INTB_VERTB, but that's the kernel's 100 Hz tick here (timer.device keeps the
+ * time with it), which has nothing to do with the pictures. So the server moves
+ * from there to Iris, when her first interrupt comes: should there be none, all
+ * stays as it was.
+ */
+static void IrisPicture(void *data, void *data2)
+{
+    struct IrisGfx_staticdata *xsd = data;
+    struct GfxBase *GfxBase = data2;
+    struct Interrupt *server = &GfxBase->vbsrv;
+
+    if (!(iris_read(IRIS_STATUS) & IRIS_VBLANK))
+        return;                                 /* (her other reason: a line, WaitBOVP()) */
+    iris_write(IRIS_STATUS, IRIS_VBLANK);
+    (void)iris_read(IRIS_STATUS);               /* her line is down now: this waits for the write */
+    if (!xsd->vblank)
+    {
+        RemIntServer(INTB_VERTB, server);
+        GfxBase->VBlank = IRIS_PICTURE_HZ;
+        xsd->vblank = TRUE;
+    }
+    AROS_INTC1(server->is_Code, server->is_Data);
+}
+
 static int IrisGfx_Init(LIBBASETYPEPTR LIBBASE)
 {
     struct IrisGfx_staticdata *xsd = &LIBBASE->xsd;
     struct GfxBase *GfxBase;
+    APTR KernelBase;
     int res = FALSE;
 
     D(bug("[IrisGfx] Init\n"));
@@ -103,6 +135,15 @@ static int IrisGfx_Init(LIBBASETYPEPTR LIBBASE)
         {
             /* Built into Kickstart: never expunged */
             LIBBASE->library.lib_OpenCnt = 1;
+
+            /* (graphics.library stays open: the interrupt uses it) */
+            KernelBase = OpenResource("kernel.resource");
+            iris_write(IRIS_STATUS, IRIS_VBLANK);
+            if (KernelBase && KrnAddIRQHandler(IRIS_IRQ, IrisPicture, xsd, GfxBase))
+            {
+                iris_write(IRIS_IRQEN, IRIS_VBLANK);
+                return TRUE;
+            }
             res = TRUE;
         }
         else

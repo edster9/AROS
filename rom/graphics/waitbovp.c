@@ -34,7 +34,8 @@
     EXAMPLE
 
     BUGS
-        This function is unimplemented.
+        Waits for the end of the whole picture, unless the platform has its
+        own version of this function.
 
     SEE ALSO
 
@@ -46,8 +47,8 @@
 {
     AROS_LIBFUNC_INIT
 
-    /* TODO: Write graphics/WaitBOVP() */
-    gfx_NotImplemented("WaitBOVP", GfxBase);
+    /* No beam to ask here: at the end of the picture it's past every ViewPort */
+    WaitTOF();
 
     AROS_LIBFUNC_EXIT
 } /* WaitBOVP */

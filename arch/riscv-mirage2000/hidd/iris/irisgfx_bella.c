@@ -40,6 +40,7 @@
 #define BELLA_MIN_STENCIL   128
 #define BELLA_MIN_CUTOUT    16
 
+#define BELLA_LINE_BYTES    4096            /* what she copies while the beam draws a line (14.8 us); measured: 4500 */
 #define BELLA_MAX_ROW       8000            /* bytes */
 
 static inline void bella_write(ULONG reg, ULONG value)
@@ -280,13 +281,13 @@ static BOOL BellaCopy(const struct BellaBitMap *from, LONG sx, LONG sy, const st
         mask_by = m.stride;
     }
 
-    /* If it moves down (or right) over itself, the last row goes first. Within a row
-       she reads before she writes. */
+    /* From the top, as the beam goes; only if it moves down over itself, the last row goes
+       first. Within a row she reads before she writes. */
     src_at = src.at;
     dst_at = dst.at;
     src_by = src.stride;
     dst_by = dst.stride;
-    if (dst_at > src_at)
+    if (from->pixels == to->pixels && y > sy && y < sy + h)
     {
         src_at += src_by * (h - 1);
         dst_at += dst_by * (h - 1);
@@ -310,6 +311,71 @@ static BOOL BellaCopy(const struct BellaBitMap *from, LONG sx, LONG sy, const st
     go_and_wait(go);
     Permit();
     mask_done(&m, freesize);
+    return TRUE;
+}
+
+/* Some rows, however small (the caller has checked them; they don't overlap) */
+static void copy_rows(const struct BellaBitMap *from, LONG sx, LONG sy, const struct BellaBitMap *to, LONG x, LONG y, LONG w, LONG h)
+{
+    struct area src, dst;
+
+    if (!bitmap_area(from, sx, sy, w, h, &src) || !bitmap_area(to, x, y, w, h, &dst))
+        return;                                     /* (can't be: they are parts of what was checked) */
+    cache_ready(&dst, &src, NULL);
+    bella_write(BELLA_DST, dst.at);
+    bella_write(BELLA_STRIDES, (ULONG)src.stride << 16 | dst.stride);
+    bella_write(BELLA_SIZE, (ULONG)h << 16 | (ULONG)w);
+    bella_write(BELLA_SRC, src.at);
+    go_and_wait(BELLA_GO_SOURCE | BELLA_GO_BYTES(log2_bytes(to->bytesperpix)));
+}
+
+/* A window on show that moves down over itself, and the beam is on its way to it: copied from
+   the bottom, it would meet the beam, and be seen half here, half there. So it's done from the
+   top and stays ahead of the beam (it's more than twice as fast), by way of two buffers: each
+   holds the rows that the one before is about to be written over.
+   FALSE: no need, or no use (the beam is on it already). */
+static BOOL BellaMoveDown(const struct BellaBitMap *bm, struct IrisGfxBitMapData *shown,
+                          LONG sx, LONG sy, LONG x, LONG y, LONG w, LONG h)
+{
+    ULONG rowbytes = (w * bm->bytesperpix + 63) & ~31UL, size, scale = shown->scaley, beam, first, last, away, takes;
+    LONG by = y - sy, rows = by < 16 ? 16 : by, row, n, next;
+    struct BellaBitMap keep[2];
+    UBYTE *mem;
+    int k = 0;
+
+    if (by <= 0 || by >= h || x >= sx + w || sx >= x + w)
+        return FALSE;
+    beam  = (iris_read(IRIS_BEAM) >> 16) & 0x7FF;
+    first = (iris_read(IRIS_POS) >> 16 & 0x7FF) + sy * scale;
+    last  = first + (h + by) * scale;
+    takes = (ULONG)w * h * bm->bytesperpix / BELLA_LINE_BYTES + 8;          /* in lines of the picture */
+    away  = first >= beam ? first - beam : first + IRIS_LINES - beam;
+    if ((beam >= first && beam <= last) || away > takes || 2 * takes > away + last - first)
+        return FALSE;
+
+    size = 2 * rows * rowbytes + 32;
+    if (!(mem = AllocMem(size, MEMF_FAST)))
+        return FALSE;
+    keep[0] = *bm;
+    keep[0].pixels = (UBYTE *)(((ULONG)mem + 31) & ~31UL);
+    keep[0].bytesperrow = rowbytes;
+    keep[1] = keep[0];
+    keep[1].pixels += rows * rowbytes;
+
+    Forbid();
+    n = rows < h ? rows : h;
+    copy_rows(bm, sx, sy, &keep[0], 0, 0, w, n);
+    for (row = 0; row < h; row += rows, k ^= 1, n = next)
+    {
+        next = h - row - rows;
+        if (next > rows)
+            next = rows;
+        if (next > 0)
+            copy_rows(bm, sx, sy + row + rows, &keep[k ^ 1], 0, 0, w, next);
+        copy_rows(&keep[k], 0, 0, bm, x, y + row, w, n);
+    }
+    Permit();
+    FreeMem(mem, size);
     return TRUE;
 }
 
@@ -442,9 +508,19 @@ VOID IrisGfx__Hidd_Gfx__CopyBox(OOP_Class *cl, OOP_Object *o, struct pHidd_Gfx_C
     struct BellaBitMap from, to;
 
     if (GC_DRMD(msg->gc) == vHidd_GC_DrawMode_Copy && (LONG)msg->width * msg->height >= BELLA_MIN_COPY &&
-        BellaGetBitMap(cl, msg->src, &from) && BellaGetBitMap(cl, msg->dest, &to) && from.pixfmt == to.pixfmt &&
-        BellaCopy(&from, msg->srcX, msg->srcY, &to, msg->destX, msg->destY, msg->width, msg->height, NULL, 0, 0))
-        return;
+        BellaGetBitMap(cl, msg->src, &from) && BellaGetBitMap(cl, msg->dest, &to) && from.pixfmt == to.pixfmt)
+    {
+        struct area a, b;
+
+        if (msg->src == msg->dest && msg->src == XSD(cl)->visible && msg->destY > msg->srcY &&
+            bitmap_area(&from, msg->srcX, msg->srcY, msg->width, msg->height, &a) &&
+            bitmap_area(&to, msg->destX, msg->destY, msg->width, msg->height, &b) &&
+            BellaMoveDown(&to, OOP_INST_DATA(XSD(cl)->bmclass, msg->dest),
+                          msg->srcX, msg->srcY, msg->destX, msg->destY, msg->width, msg->height))
+            return;
+        if (BellaCopy(&from, msg->srcX, msg->srcY, &to, msg->destX, msg->destY, msg->width, msg->height, NULL, 0, 0))
+            return;
+    }
     OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
 }
 

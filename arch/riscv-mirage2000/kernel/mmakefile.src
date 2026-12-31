@@ -22,6 +22,7 @@ CFILES := \
         kernel_startup \
         kernel_console \
         kernel_profile \
+        kernel_plic \
         kernel_unaligned
 
 AFILES := \

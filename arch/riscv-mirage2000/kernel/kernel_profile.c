@@ -164,6 +164,7 @@ void m2kProfileTick(struct ExceptionContext *ctx)
 
     /* The system's own tick, when it is due; then the next sample. (An odd
        interval, so that samples do not walk in step with the 100 Hz tick.) */
+    m2kPLICRescue();
     krnTimerTick(ctx);
     now = krnReadTime();
     next = now + M2K_TIMEBASE_HZ / (PROF_HZ + 13);

@@ -93,6 +93,11 @@ UQUAD krnReadTimeHook(void);
 
 /* The console (kernel_mmode.h's krnUart*) is the Mirage 2000's UART (kernel_console.c) */
 
+/* Our chips' interrupts (kernel_plic.c) */
+void m2kPLICInit(void);
+void m2kExternalIRQ(void);
+void m2kPLICRescue(void);
+
 /* The profiler, in place of krnTimerTick (kernel_profile.c) */
 struct ExceptionContext;
 void m2kProfileTick(struct ExceptionContext *ctx);
