@@ -77,7 +77,7 @@
 
 /***************************************************************************/
 
-UBYTE version[] = "$VER: ClickToFront 0.4 (13.10.2008)";
+UBYTE version[] = "$VER: ClickToFront 0.5 (30.12.2026)";
 
 #define ARG_TEMPLATE "CX_PRIORITY=PRI/N/K,QUALIFIER/K,NUMCLICKS=CLICKS/N/K"
 
@@ -144,6 +144,7 @@ static void freeResources(CFState *cs);
 static BOOL initiate(int argc, char **argv, CFState *cs);
 static void getQualifier(STRPTR qualString);
 static void clicktoFront(CxMsg *msg, CxObj *co);
+static BOOL overDepthGadget(struct Window *window);
 static CONST_STRPTR _(ULONG id);
 static BOOL Locale_Initialize(VOID);
 static VOID Locale_Deinitialize(VOID);
@@ -376,6 +377,35 @@ static void freeResources(CFState *cs)
 
 /************************************************************************************/
 
+/* Is the pointer on the window's depth gadget? */
+static BOOL overDepthGadget(struct Window *window)
+{
+    LONG x = window->WScreen->MouseX - window->LeftEdge;
+    LONG y = window->WScreen->MouseY - window->TopEdge;
+    struct Gadget *gad;
+
+    for (gad = window->FirstGadget; gad; gad = gad->NextGadget)
+    {
+        if ((gad->GadgetType & GTYP_SYSTYPEMASK) == GTYP_WDEPTH)
+        {
+            LONG left = gad->LeftEdge, top = gad->TopEdge;
+            LONG width = gad->Width, height = gad->Height;
+
+            if (gad->Flags & GFLG_RELRIGHT)  left   += window->Width - 1;
+            if (gad->Flags & GFLG_RELBOTTOM) top    += window->Height - 1;
+            if (gad->Flags & GFLG_RELWIDTH)  width  += window->Width;
+            if (gad->Flags & GFLG_RELHEIGHT) height += window->Height;
+
+            if (x >= left && x < left + width && y >= top && y < top + height)
+                return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/************************************************************************************/
+
 static void clicktoFront(CxMsg *cxm, CxObj *co)
 {
     /* NOTE! Should use arbitration for IntuitionBase... */
@@ -428,6 +458,22 @@ static void clicktoFront(CxMsg *cxm, CxObj *co)
                Error: IB->ActiveWindow is non-NULL even if there is no
                active window!
             */
+            if (cfInfo.ci_thisWindow == NULL)
+            {
+                /* The screen's title bar */
+                return;
+            }
+
+            /*
+               The depth gadget decides for itself, when the button is let go:
+               a window that was brought to the front now would be sent back.
+            */
+            if (overDepthGadget(cfInfo.ci_thisWindow))
+            {
+                cfInfo.ci_clicksDone = 0L;
+                return;
+            }
+
             if (layer->front != NULL)
             {
                 /*
