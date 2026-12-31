@@ -25,6 +25,13 @@ FILES := \
         atomic_sync \
         atomic_generic
 
+# The Mirage 2000's A25 writes its whole data cache back at a fence, several
+# times for every drawing call; its drivers clean the cache where the blitter
+# or the display is about to read.
+ifeq ($(AROS_TARGET_ARCH),mirage2000)
+USER_CPPFLAGS += -DRISCVATOMIC_NO_FENCE
+endif
+
 %build_linklib mmake=linklibs-riscvatomic libname=riscvatomic \
     files="$(FILES)"
 

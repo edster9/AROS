@@ -18,7 +18,10 @@
     A memory order stronger than relaxed adds a fence rw,rw before and
     after the access, which orders it against other bus masters (DMA) as
     the A extension's .aqrl forms would; the hart's own accesses are in
-    program order anyway.
+    program order anyway. Where a fence is expensive and the drivers of
+    bus masters take care of the memory order themselves, the platform
+    defines RISCVATOMIC_NO_FENCE (mmakefile.src): on an Andes A25 a
+    fence writes the whole data cache back.
 
     The C functions get other names and the library symbols through asm
     labels: the compare-exchange calls drop the builtin's weak argument,
@@ -58,20 +61,26 @@ typedef __UINT64_TYPE__ U8;
 /* gcc's memory model argument: the order is in the low 16 bits */
 #define ATOMIC_ORDERED(mo)  (((mo) & 0xffff) != __ATOMIC_RELAXED)
 
+#if defined(RISCVATOMIC_NO_FENCE)
+#define ATOMIC_FENCE() __asm__ __volatile__("" ::: "memory")
+#else
+#define ATOMIC_FENCE() __asm__ __volatile__("fence rw, rw" ::: "memory")
+#endif
+
 static inline __attribute__((always_inline)) unsigned long atomic_begin(int mo)
 {
     unsigned long mie;
 
     __asm__ __volatile__("csrrci %0, mstatus, %1" : "=r"(mie) : "i"(MSTATUS_MIE) : "memory");
     if (ATOMIC_ORDERED(mo))
-        __asm__ __volatile__("fence rw, rw" ::: "memory");
+        ATOMIC_FENCE();
     return mie;
 }
 
 static inline __attribute__((always_inline)) void atomic_end(unsigned long mie, int mo)
 {
     if (ATOMIC_ORDERED(mo))
-        __asm__ __volatile__("fence rw, rw" ::: "memory");
+        ATOMIC_FENCE();
     if (mie & MSTATUS_MIE)
         __asm__ __volatile__("csrsi mstatus, %0" :: "i"(MSTATUS_MIE) : "memory");
     else
