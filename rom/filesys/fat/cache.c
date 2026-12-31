@@ -28,8 +28,13 @@
  *
  * If the requested range is not in the hash table, a cache block is
  * removed from the head of the free list and from any hash table list it
- * is in, and used to read the appropriate range from disk. This block is
- * then added to the hash table at its new location.
+ * is in, and added to the hash table at its new location.
+ *
+ * A range is read in pieces, as they are asked for: an icon or a directory
+ * costs a few KB, not the whole range. Reading in order is noticed by the
+ * pieces already there just before the one wanted (in this range and at the
+ * end of the one before it on disk): as many again are read in one request,
+ * so that a long file soon comes a whole range at a time.
  *
  * Two elements are returned to the client when a requested block is found:
  * an opaque cache block handle, and a pointer to the data buffer.
@@ -39,11 +44,11 @@
  * tail of the free list through its second list node. The block then
  * remains in the hash table until reused for a different range.
  *
- * If a disk block is marked dirty by the client, the entire containing
- * range is marked dirty and added to the tail of the dirty list through
- * the cache block's second node. The dirty list is flushed periodically
- * (currently once per second), and additionally whenever the free list
- * becomes empty.
+ * If a disk block is marked dirty by the client, the piece of the range it
+ * is in is marked dirty, and the range is added to the tail of the dirty
+ * list through the cache block's second node. The dirty list is flushed
+ * periodically (currently once per second), and additionally whenever the
+ * free list becomes empty. Only dirty pieces are written.
  *
  */
 
@@ -66,6 +71,7 @@ void MarkVolumeDirty(struct Globals *glob);
 #define RANGE_BYTES 65536
 #define RANGE_SIZE (1 << c->range_shift)
 #define RANGE_MASK (RANGE_SIZE - 1)
+#define PIECE_BYTES (c->block_size << c->piece_shift)
 
 /* Every open file holds a range, so a small cache gets smaller ranges
  * rather than fewer of them */
@@ -80,6 +86,11 @@ void MarkVolumeDirty(struct Globals *glob);
 #define NODE2(A) \
    ((struct BlockRange *)(((A) != NULL) ? \
    (((BYTE *)(A)) - (IPTR)&((struct BlockRange *)NULL)->node2) : NULL))
+
+/* A client's handle points at the piece's own index in its range's array */
+#define HANDLE_PIECE(H) (*(UBYTE *)(H))
+#define HANDLE_RANGE(H) ((struct BlockRange *)((UBYTE *)(H) \
+    - HANDLE_PIECE(H) - (IPTR)((struct BlockRange *)NULL)->piece))
 
 
 /* Ranges to cache for a volume: 1/1024 of its size (the size of its FAT at
@@ -112,7 +123,7 @@ APTR Cache_CreateCache(APTR priv, ULONG hash_size, ULONG block_count,
     struct DosLibrary *dos_base)
 {
     struct Cache _c, *c = &_c;
-    ULONG i;
+    ULONG i, j;
     BOOL success = TRUE;
     struct BlockRange *b;
 
@@ -130,6 +141,11 @@ APTR Cache_CreateCache(APTR priv, ULONG hash_size, ULONG block_count,
         c->block_size = block_size;
         c->block_count = block_count;
         c->range_shift = range_shift;
+        c->pieces = RANGE_PIECES;
+        while(c->pieces > (1 << range_shift))
+            c->pieces >>= 1;
+        while((c->pieces << c->piece_shift) < (1 << range_shift))
+            c->piece_shift++;
         c->hash_size = hash_size;
 
         /* Allocate hash table */
@@ -163,6 +179,9 @@ APTR Cache_CreateCache(APTR priv, ULONG hash_size, ULONG block_count,
                 b->state = BS_EMPTY;
                 b->num = 0;
                 b->data = (UBYTE *)b + sizeof(struct BlockRange);
+                b->valid = b->dirty = 0;
+                for(j = 0; j < RANGE_PIECES; j++)
+                    b->piece[j] = j;
                 c->blocks[i] = b;
                 AddTail((struct List *)&c->free_list,
                     (struct Node *)&b->node2);
@@ -205,28 +224,74 @@ VOID Cache_DestroyCache(APTR cache)
 }
 
 
+/* The range starting at block num, if it is in the cache */
+static struct BlockRange *FindRange(struct Cache *c, ULONG num)
+{
+    struct BlockRange *b;
+
+    ForeachNode(&c->hash_table[(num >> c->range_shift) & (c->hash_size - 1)], b)
+    {
+        if(b->num == num)
+            return b;
+    }
+
+    return NULL;
+}
+
+
+/* Read a piece of a range that isn't there yet, and more of the range if the
+ * pieces before it say that the disk is being read in order */
+static LONG FillRange(struct Cache *c, struct BlockRange *b, ULONG piece)
+{
+    struct BlockRange *before;
+    ULONG count, limit, p;
+    LONG error;
+
+    for(count = 0; count < piece && (b->valid & (1 << (piece - 1 - count)));)
+        count++;
+    if(count == piece && b->num >= RANGE_SIZE
+        && (before = FindRange(c, b->num - RANGE_SIZE)) != NULL)
+    {
+        for(p = c->pieces; p-- > 0 && (before->valid & (1 << p));)
+            count++;
+    }
+    if(count == 0)
+        count = 1;
+
+    /* Never over a piece that is there: it may have been changed */
+    for(limit = 1; limit < count && piece + limit < c->pieces
+        && !(b->valid & (1 << (piece + limit)));)
+        limit++;
+    count = limit;
+
+    error = AccessDisk(FALSE, b->num + (piece << c->piece_shift),
+        count << c->piece_shift, c->block_size,
+        b->data + piece * PIECE_BYTES, c->priv);
+    if(error == 0)
+        b->valid |= ((1 << count) - 1) << piece;
+
+    return error;
+}
+
+
 APTR Cache_GetBlock(APTR cache, ULONG blockNum, UBYTE **data)
 {
     struct Cache *c = cache;
-    struct BlockRange *b = NULL, *b2;
-    LONG error = 0, data_offset;
-    struct MinList *l =
-        &c->hash_table[(blockNum >> c->range_shift) & (c->hash_size - 1)];
+    struct BlockRange *b;
+    LONG error = 0;
+    ULONG offset, piece;
     struct MinNode *n;
 
-    /* Change block number to the start block of a range and get byte offset
-     * within range */
+    /* Change block number to the start block of a range and get the block's
+     * place within the range */
 
-    data_offset = (blockNum - (blockNum & ~RANGE_MASK)) * c->block_size;
+    offset = blockNum & RANGE_MASK;
+    piece = offset >> c->piece_shift;
     blockNum &= ~RANGE_MASK;
 
     /* Check existing valid blocks first */
 
-    ForeachNode(l, b2)
-    {
-        if(b2->num == blockNum)
-            b = b2;
-    }
+    b = FindRange(c, blockNum);
 
     if(b != NULL)
     {
@@ -254,60 +319,63 @@ APTR Cache_GetBlock(APTR cache, ULONG blockNum, UBYTE **data)
             n = (struct MinNode *)RemHead((struct List *)&c->free_list);
         }
 
-        if(n != NULL)
+        b = NODE2(n);
+        if(b != NULL)
         {
-            b = (struct BlockRange *)NODE2(n);
+            /* Remove block from its old position in the hash, and add it at
+             * the new location, with nothing read yet */
 
-            /* Read the block from disk */
-
-            if (b)
-            {
-                if(AccessDisk(FALSE, blockNum, RANGE_SIZE, c->block_size,
-                    b->data, c->priv) == 0)
-                {
-                    /* Remove block from its old position in the hash */
-
-                    if(b->state == BS_VALID)
-                        Remove((struct Node *)b);
-
-                    /* Add it to the hash at the new location */
-
-                    AddHead((struct List *)l, (struct Node *)&b->node1);
-                    b->num = blockNum;
-                    b->state = BS_VALID;
-                    b->use_count = 1;
-                }
-                else
-                {
-                    /* Read failed, so put the block back on the free list */
-
-                    b->state = BS_EMPTY;
-                    AddHead((struct List *)&c->free_list,
-                        (struct Node *)&b->node2);
-                    b = NULL;
-                    error = ERROR_UNKNOWN;
-                }
-            }
-            else
-                error = ERROR_UNKNOWN;
+            if(b->state == BS_VALID)
+                Remove((struct Node *)b);
+            AddHead((struct List *)&c->hash_table[(blockNum >> c->range_shift)
+                & (c->hash_size - 1)], (struct Node *)&b->node1);
+            b->num = blockNum;
+            b->state = BS_VALID;
+            b->valid = b->dirty = 0;
+            b->use_count = 1;
         }
         else
             error = ERROR_NO_FREE_STORE;
     }
 
+    /* Read the piece the block is in, if it isn't there */
+
+    if(b != NULL && !(b->valid & (1 << piece))
+        && FillRange(c, b, piece) != 0)
+    {
+        /* Read failed, so give the range back. If there is nothing in it, it
+         * is the first to be used again */
+
+        if(--b->use_count == 0 && b->state != BS_DIRTY)
+        {
+            if(b->valid == 0)
+            {
+                Remove((struct Node *)b);
+                b->state = BS_EMPTY;
+                AddHead((struct List *)&c->free_list,
+                    (struct Node *)&b->node2);
+            }
+            else
+                AddTail((struct List *)&c->free_list,
+                    (struct Node *)&b->node2);
+        }
+        b = NULL;
+        error = ERROR_UNKNOWN;
+    }
+
     /* Set data pointer and error, and return cache block handle */
 
-    *data = b ? (b->data + data_offset) : NULL;
+    *data = b ? (b->data + offset * c->block_size) : NULL;
     SetIoErr(error);
 
-    return b;
+    return b ? &b->piece[piece] : NULL;
 }
 
 
 VOID Cache_FreeBlock(APTR cache, APTR block)
 {
     struct Cache *c = cache;
-    struct BlockRange *b = block;
+    struct BlockRange *b = HANDLE_RANGE(block);
 
     /* Decrement usage count */
 
@@ -325,8 +393,9 @@ VOID Cache_FreeBlock(APTR cache, APTR block)
 VOID Cache_MarkBlockDirty(APTR cache, APTR block)
 {
     struct Cache *c = cache;
-    struct BlockRange *b = block;
+    struct BlockRange *b = HANDLE_RANGE(block);
 
+    b->dirty |= 1 << HANDLE_PIECE(block);
     if(b->state != BS_DIRTY)
     {
         b->state = BS_DIRTY;
@@ -340,85 +409,98 @@ VOID Cache_MarkBlockDirty(APTR cache, APTR block)
 }
 
 
-/* The dirty range starting at block num, if there is one */
-static struct BlockRange *FindDirtyRange(struct Cache *c, ULONG num)
+/* Write dirty pieces of one range, or of several that follow each other on
+ * disk, as one request: from piece `first` of the first range to before piece
+ * `end` of the last. */
+static LONG WritePieces(struct Cache *c, struct BlockRange **group,
+    ULONG count, ULONG first, ULONG end)
 {
-    struct BlockRange *b;
+    ULONG range_bytes = c->block_size << c->range_shift, i, bytes, at = 0;
+    UBYTE *data = group[0]->data + first * PIECE_BYTES;
 
-    ForeachNode(&c->hash_table[(num >> c->range_shift) & (c->hash_size - 1)], b)
+    if(count > 1)
     {
-        if(b->num == num && b->state == BS_DIRTY)
-            return b;
+        for(i = 0; i < count; i++)
+        {
+            data = group[i]->data;
+            bytes = (i == count - 1) ? end * PIECE_BYTES : range_bytes;
+            if(i == 0)
+            {
+                data += first * PIECE_BYTES;
+                bytes -= first * PIECE_BYTES;
+            }
+            CopyMem(data, c->flush_buf + at, bytes);
+            at += bytes;
+        }
+        data = c->flush_buf;
     }
 
-    return NULL;
+    return AccessDisk(TRUE, group[0]->num + (first << c->piece_shift),
+        (((count - 1) * c->pieces) + end - first) << c->piece_shift,
+        c->block_size, data, c->priv);
 }
 
 
 BOOL Cache_Flush(APTR cache)
 {
     struct Cache *c = cache;
-    LONG error = 0, td_error;
+    LONG error = 0;
     struct MinNode *n;
-    struct BlockRange *b, *group[FLUSH_RANGES];
-    ULONG count, i, range_bytes = c->block_size << c->range_shift;
-    UBYTE *data;
+    struct BlockRange *b, *next, *group[FLUSH_RANGES];
+    ULONG count, first, end, i;
+    UWORD mask;
 
-    /* A failed range is put back at the head. Do not remove it again while
-     * evaluating the next iteration: the caller must be able to retry it. */
+    /* A range leaves the list when all its dirty pieces are written. One that
+     * fails stays at the head: the caller must be able to retry it. */
     while(error == 0 &&
-        (n = (struct MinNode *)RemHead((struct List *)&c->dirty_list)) != NULL)
+        (n = (struct MinNode *)GetHead((struct List *)&c->dirty_list)) != NULL)
     {
-        /* Take along the dirty ranges that follow this one on disk */
         b = NODE2(n);
-        if (b)
+
+        /* The first run of dirty pieces */
+        for(first = 0; first < c->pieces && !(b->dirty & (1 << first));)
+            first++;
+        for(end = first; end < c->pieces && (b->dirty & (1 << end));)
+            end++;
+        group[0] = b;
+        count = 1;
+
+        /* If it runs to the end of the range, take along the dirty pieces
+         * that follow it on disk */
+        while(end == c->pieces && c->flush_buf != NULL
+            && count < c->flush_ranges
+            && (next = FindRange(c, b->num + count * RANGE_SIZE)) != NULL
+            && next->state == BS_DIRTY && (next->dirty & 1))
         {
-            group[0] = b;
-            count = 1;
-            data = b->data;
-            if(c->flush_buf != NULL)
+            group[count++] = next;
+            for(end = 0; end < c->pieces && (next->dirty & (1 << end));)
+                end++;
+        }
+
+        if(end > first || count > 1)
+            error = WritePieces(c, group, count, first, end);
+
+        /* What was written is clean. Transfer ranges with nothing more to
+         * write to the free list if unused */
+        for(i = 0; i < count && error == 0; i++)
+        {
+            mask = (i == count - 1) ? (1UL << end) - 1 : (UWORD)~0;
+            if(i == 0)
+                mask &= ~((1UL << first) - 1);
+            group[i]->dirty &= ~mask;
+            if(group[i]->dirty == 0)
             {
-                while(count < c->flush_ranges && (group[count] =
-                    FindDirtyRange(c, b->num + count * RANGE_SIZE)) != NULL)
-                {
-                    Remove((struct Node *)&group[count]->node2);
-                    count++;
-                }
-                if(count > 1)
-                {
-                    for(i = 0; i < count; i++)
-                        CopyMem(group[i]->data, c->flush_buf + i * range_bytes,
-                            range_bytes);
-                    data = c->flush_buf;
-                }
-            }
-
-            /* Write dirty block ranges to disk */
-            td_error = AccessDisk(TRUE, b->num, count * RANGE_SIZE,
-                c->block_size, data, c->priv);
-
-            /* Transfer block ranges to free list if unused, or put them back
-             * on the dirty list upon an error, first range first */
-
-            for(i = count; i-- > 0;)
-            {
-                if(td_error == 0)
-                {
-                    group[i]->state = BS_VALID;
-                    if(group[i]->use_count == 0)
-                        AddTail((struct List *)&c->free_list,
-                            (struct Node *)&group[i]->node2);
-                }
-                else
-                    AddHead((struct List *)&c->dirty_list,
+                Remove((struct Node *)&group[i]->node2);
+                group[i]->state = BS_VALID;
+                if(group[i]->use_count == 0)
+                    AddTail((struct List *)&c->free_list,
                         (struct Node *)&group[i]->node2);
             }
-            if(td_error != 0)
-                error = ERROR_UNKNOWN;
         }
     }
 
+    if(error != 0)
+        error = ERROR_UNKNOWN;
     SetIoErr(error);
     return error == 0;
 }
-

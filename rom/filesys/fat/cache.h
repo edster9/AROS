@@ -10,6 +10,9 @@
 #include <exec/types.h>
 #include <exec/lists.h>
 
+/* A range is read and written in this many pieces */
+#define RANGE_PIECES 16
+
 struct BlockRange
 {
     struct MinNode node1;    /* links into hash table */
@@ -18,6 +21,9 @@ struct BlockRange
     UWORD state;
     ULONG num;    /* start block number */
     UBYTE *data;    /* actual block data */
+    UWORD valid;    /* one bit a piece: read from the disk */
+    UWORD dirty;    /* one bit a piece: changed since */
+    UBYTE piece[RANGE_PIECES];    /* handles for clients: each its own index */
 };
 
 struct Cache
@@ -33,6 +39,8 @@ struct Cache
     struct MinList dirty_list;    /* the dirty list */
     struct MinList free_list;    /* the free list */
     ULONG range_shift;  /* blocks per range, as a power of two */
+    ULONG piece_shift;  /* blocks per piece of a range, likewise */
+    ULONG pieces;       /* pieces in a range */
     ULONG flush_ranges; /* most ranges flush_buf holds */
     UBYTE *flush_buf;    /* adjacent dirty ranges are gathered here */
 };
