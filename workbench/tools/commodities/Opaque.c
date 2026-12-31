@@ -10,6 +10,9 @@
 #include <graphics/gfxbase.h>
 #include <libraries/commodities.h>
 #include <libraries/locale.h>
+#include <devices/input.h>
+#include <devices/inputevent.h>
+#include <string.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/intuition.h>
@@ -49,9 +52,12 @@
 
 #define CALL_WINDOWFUNCS_IN_INPUTHANDLER 0
 
+/* A step is prepared while the beam draws the window's last lines: so many before its end */
+#define BEAMLEAD 48
+
 /************************************************************************************/
 
-UBYTE version[] = "$VER: Opaque 0.8 (31.12.2026)";
+UBYTE version[] = "$VER: Opaque 0.9 (31.12.2026)";
 
 #define ARG_TEMPLATE "CX_PRIORITY=PRI/N/K"
 
@@ -94,6 +100,7 @@ static struct Rectangle mousebounds;
 static LONG  gadgetLeft, gadgetTop;
 static LONG  gadgetWidth, gadgetHeight;
 static BYTE  actionsig, icontrolsig;
+static struct IOStdReq *inputio;          /* NULL: no input.device */
 static UBYTE actiontype;
 static BOOL  opaque_active;
 static WORD  endmousex, endmousey;
@@ -334,6 +341,15 @@ static void Cleanup(CONST_STRPTR msg)
 
     if (myargs) FreeArgs(myargs);
 
+    if (inputio)
+    {
+        struct MsgPort *port = inputio->io_Message.mn_ReplyPort;
+
+        CloseDevice((struct IORequest *)inputio);
+        DeleteIORequest((struct IORequest *)inputio);
+        DeleteMsgPort(port);
+    }
+
     if (actionsig) FreeSignal(actionsig);
     if (icontrolsig) FreeSignal(icontrolsig);
 
@@ -357,6 +373,15 @@ static void DosError(void)
 
 static void Init(void)
 {
+    struct MsgPort *port = CreateMsgPort();
+
+    inputio = (struct IOStdReq *)CreateIORequest(port, sizeof(struct IOStdReq));
+    if (!inputio || OpenDevice("input.device", 0, (struct IORequest *)inputio, 0))
+    {
+        if (inputio) DeleteIORequest((struct IORequest *)inputio);
+        if (port) DeleteMsgPort(port);
+        inputio = NULL;
+    }
 
     /* create "action" signal, to handle window dragging and resize events */
     maintask = FindTask(0);
@@ -642,12 +667,30 @@ static BOOL SizePending(struct Window *win)
 
 /************************************************************************************/
 
-/* Wait until the monitor's beam is below the window, where it is and where it goes */
+/* Intuition keeps MoveWindow() and ChangeWindowBox() for the next input event: the
+   next time the mouse moves, wherever the beam is by then. So here is an event, of no
+   meaning; when it's back, the window is in its new place. */
+static void DoItNow(void)
+{
+    struct InputEvent ie;
+
+    if (!inputio) return;
+    memset(&ie, 0, sizeof(ie));
+    ie.ie_Class = IECLASS_NULL;
+    inputio->io_Command = IND_WRITEEVENT;
+    inputio->io_Data    = &ie;
+    inputio->io_Length  = sizeof(ie);
+    DoIO((struct IORequest *)inputio);
+}
+
+/************************************************************************************/
+
+/* Wait until the monitor's beam is about to leave the window, where it is and where it goes */
 static void WaitBeam(void)
 {
     struct Window *win = actionwin;
     struct ViewPort part;
-    LONG bottom = 0, moved;
+    LONG bottom = 0, lead = 0, moved;
     ULONG lock = LockIBase(0);
 
     if (win && WindowIsOpen(win))
@@ -662,12 +705,13 @@ static void WaitBeam(void)
             bottom = moved;
         if (bottom > scr->Height)
             bottom = scr->Height;
+        lead = win->Height / 2;
     }
     UnlockIBase(lock);
 
     if (bottom > 0)
     {
-        part.DHeight = bottom;
+        part.DHeight = bottom - ((lead < BEAMLEAD) ? lead : BEAMLEAD);
         WaitBOVP(&part);
     }
     else
@@ -729,6 +773,7 @@ static BOOL HandleAction(void)
         actionstart_winx = newx;
         actionstart_winy = newy;
 #endif
+        DoItNow();
     }
     else
     {
@@ -748,6 +793,7 @@ static BOOL HandleAction(void)
 
             /* SizeWindow(win, neww - winw, newh - winh); */
             ChangeWindowBox(win, winx, winy, neww, newh);
+            DoItNow();
         }
         sizewaits = 0;
     }
@@ -806,7 +852,7 @@ static void HandleAll(void)
         if (sigs & actionmask)
         {
             /* "Action" == window moving or resizing. One per frame, when the beam
-               has just left the window: it's in its new place before the beam is
+               is just leaving the window: it's in its new place before the beam is
                back. The step goes to where the pointer is by then; mouse events
                that arrive later set the signal again, so the last position is
                never lost. */

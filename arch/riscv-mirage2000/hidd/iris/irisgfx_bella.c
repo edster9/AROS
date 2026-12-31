@@ -329,6 +329,30 @@ static void copy_rows(const struct BellaBitMap *from, LONG sx, LONG sy, const st
     go_and_wait(BELLA_GO_SOURCE | BELLA_GO_BYTES(log2_bytes(to->bytesperpix)));
 }
 
+/* A part of the screen on show is about to be copied over itself, and the beam is in its last
+   lines: a copy started now would catch up with it, and the picture show the upper part in its old
+   place, the lower in the new one. Wait the moment (at most BEAM_PATIENCE lines) until it can't.
+   From the top it may start behind the beam, if it takes longer than the beam does for the rest. */
+#define BEAM_PATIENCE       128             /* lines of the picture: 1.9 ms */
+
+static void beam_leaves(const struct BellaBitMap *bm, struct IrisGfxBitMapData *shown, LONG sy, LONG y, LONG w, LONG h)
+{
+    ULONG scale = shown->scaley, origin = iris_read(IRIS_POS) >> 16 & 0x7FF, first, last, rest = 0, beam;
+
+    first = origin + (y < sy ? y : sy) * scale;
+    last  = origin + ((y > sy ? y : sy) + h) * scale;
+    if (last > IRIS_HEIGHT)
+        last = IRIS_HEIGHT;
+    if (y <= sy)
+        rest = (ULONG)w * h * bm->bytesperpix / BELLA_LINE_BYTES / 2;   /* (half: to be safe) */
+    beam = iris_read(IRIS_BEAM) >> 16 & 0x7FF;
+    if (beam < first || beam + rest >= last || last - rest - beam > BEAM_PATIENCE)
+        return;
+    do
+        beam = iris_read(IRIS_BEAM) >> 16 & 0x7FF;
+    while (beam >= first && beam + rest < last);
+}
+
 /* A window on show that moves down over itself, and the beam is on its way to it: copied from
    the bottom, it would meet the beam, and be seen half here, half there. So it's done from the
    top and stays ahead of the beam (it's more than twice as fast), by way of two buffers: each
@@ -512,12 +536,17 @@ VOID IrisGfx__Hidd_Gfx__CopyBox(OOP_Class *cl, OOP_Object *o, struct pHidd_Gfx_C
     {
         struct area a, b;
 
-        if (msg->src == msg->dest && msg->src == XSD(cl)->visible && msg->destY > msg->srcY &&
+        if (msg->src == msg->dest && msg->src == XSD(cl)->visible &&
             bitmap_area(&from, msg->srcX, msg->srcY, msg->width, msg->height, &a) &&
-            bitmap_area(&to, msg->destX, msg->destY, msg->width, msg->height, &b) &&
-            BellaMoveDown(&to, OOP_INST_DATA(XSD(cl)->bmclass, msg->dest),
-                          msg->srcX, msg->srcY, msg->destX, msg->destY, msg->width, msg->height))
-            return;
+            bitmap_area(&to, msg->destX, msg->destY, msg->width, msg->height, &b))
+        {
+            struct IrisGfxBitMapData *shown = OOP_INST_DATA(XSD(cl)->bmclass, msg->dest);
+
+            beam_leaves(&to, shown, msg->srcY, msg->destY, msg->width, msg->height);
+            if (msg->destY > msg->srcY &&
+                BellaMoveDown(&to, shown, msg->srcX, msg->srcY, msg->destX, msg->destY, msg->width, msg->height))
+                return;
+        }
         if (BellaCopy(&from, msg->srcX, msg->srcY, &to, msg->destX, msg->destY, msg->width, msg->height, NULL, 0, 0))
             return;
     }
