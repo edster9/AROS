@@ -6,4 +6,9 @@ include $(SRCDIR)/config/aros.cfg
 # (RV32IMAFDC) in Gowin's AE350, the kernel loaded by the Mirage 2000's boot
 # ROM as a Kickstart image and running in M-mode with no MMU.
 
+# Built without the A extension (configure): libriscvatomic, which the
+# toolchain's default link and the kernel's own link take, is built with
+# the core linklibs.
+#MM- core-linklibs-riscvatomic-mirage2000 : linklibs-riscvatomic
+
 %common

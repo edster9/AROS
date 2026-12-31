@@ -2335,6 +2335,11 @@ case "$target_os" in
         if test "$aros_kernel_toolchain" = "llvm"; then
             aros_kernel_llvmwrapper=yes
         fi
+        dnl The A25 has the A extension, but an AMO or LR/SC on a DDR3 line
+        dnl that isn't in its data cache never finishes. So A is left out, as
+        dnl on the RP2350: atomic operations are calls to libriscvatomic.
+        gcc_default_cpu="rv32imfdc_zicsr_zifencei"
+        use_libatomic=no
         aros_enable_mmu=no
         PLATFORM_RISCVMMODE="#define __AROSPLATFORM_RISCV_MMODE__"
         case "$target_cpu" in
