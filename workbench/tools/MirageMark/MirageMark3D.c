@@ -363,19 +363,19 @@ static struct test
     double result;
 } tests[] =
 {
-    { "Clearing the picture",   "Mpixel/s",  flat,      clear_picture, W * H / 1e6,             1, 0 },
-    { "Large triangles",        "Mpixel/s",  flat,      large,         HALF,                    1, 0 },
-    { "Small triangles",        "1000/s",    flat,      small,         50e-3,                   1, 0 },
-    { "Colour gradients",       "Mpixel/s",  shaded,    gradients,     HALF,                    1, 0 },
-    { "... in front or behind", "Mpixel/s",  deep,      depth,         HALF,                    1, 0 },
-    { "See-through",            "Mpixel/s",  glass,     see_through,   HALF,                    1, 0 },
-    { "Textures",               "Mpixel/s",  textured,  texture,       HALF,                    1, 0 },
-    { "Smooth textures",        "Mpixel/s",  smooth,    texture,       HALF,                    1, 0 },
-    { "Sending textures",       "Mpixel/s",  upload,    send_texture,  TEX * TEX / 1e6,         1, 0 },
-    { "A shader's light",       "Mpixel/s",  shader,    shader_light,  HALF,                    1, 0 },
-    { "Moving and lighting",    "1000 tri/s", far_world, corners,      RINGS * SIDES * 2e-3,    1, 0 },
-    { "Showing the picture",    "frames/s",  flat,      show_picture,  1,                       1, 0 },
-    { "A turning ring",         "frames/s",  world,     scene,         1,                       1, 0 },
+    { "Clearing the picture",   "Mpixel/s",  flat,      clear_picture, W * H / 1e6,             1, 2.76 },
+    { "Large triangles",        "Mpixel/s",  flat,      large,         HALF,                    1, 0.35 },
+    { "Small triangles",        "1000/s",    flat,      small,         50e-3,                   1, 0.81 },
+    { "Colour gradients",       "Mpixel/s",  shaded,    gradients,     HALF,                    1, 0.33 },
+    { "... in front or behind", "Mpixel/s",  deep,      depth,         HALF,                    1, 0.38 },
+    { "See-through",            "Mpixel/s",  glass,     see_through,   HALF,                    1, 0.30 },
+    { "Textures",               "Mpixel/s",  textured,  texture,       HALF,                    1, 0.20 },
+    { "Smooth textures",        "Mpixel/s",  smooth,    texture,       HALF,                    1, 0.17 },
+    { "Sending textures",       "Mpixel/s",  upload,    send_texture,  TEX * TEX / 1e6,         1, 1.40 },
+    { "A shader's light",       "Mpixel/s",  shader,    shader_light,  HALF,                    1, 0.11 },
+    { "Moving and lighting",    "1000 tri/s", far_world, corners,      RINGS * SIDES * 2e-3,    1, 17.02 },
+    { "Showing the picture",    "frames/s",  flat,      show_picture,  1,                       1, 94.50 },
+    { "A turning ring",         "frames/s",  world,     scene,         1,                       1, 3.62 },
 };
 #define TESTS   (sizeof(tests) / sizeof(tests[0]))
 
@@ -581,7 +581,10 @@ static void show(LONG total)
         print(16, y, t->name);
         sprintf(s, "%9.2f %s", t->result, t->unit);
         print(200, y, s);
-        sprintf(s, "%6d", (int)score(t));
+        if (t->first > 0)
+            sprintf(s, "%6d", (int)score(t));
+        else
+            strcpy(s, "     -");        /* nothing to compare it with yet */
         print(368, y, s);
         if (bar > 0) {
             SetAPen(rp, 3);
