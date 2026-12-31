@@ -6,6 +6,7 @@
           VBLANK interrupt: the kernel's tick) it reads Ida's two counters and
           its buttons, as the Amiga's driver reads JOY0DAT: the difference since
           the last look is the move, so none is lost however late the look.
+          The wheel is a third counter: its steps go on as wheel events.
           A tablet (absolute: a place on the picture) is read too: its place,
           in the shown screen's pixels, is an absolute event (no
           vHidd_Mouse_Relative flag), so the pointer goes exactly there.
@@ -39,6 +40,8 @@ static AROS_INTH1(mouse_vblank, struct mouse_data *, mousedata)
     UWORD x = ida_read(IDA_MOUSEX), y = ida_read(IDA_MOUSEY);
     UWORD buttons = ida_read(IDA_BUTTONS) & 7;
     ULONG tablet = ida_read(IDA_TABLET);
+    WORD turned = (WORD)((UWORD)ida_read(IDA_WHEEL) - mousedata->lastwheel);
+    int steps;
 
     /* A mouse: its moves since the last look */
     e->x = (WORD)(x - mousedata->lastx);
@@ -68,6 +71,22 @@ static AROS_INTH1(mouse_vblank, struct mouse_data *, mousedata)
         e->type = vHidd_Mouse_Motion;
         e->flags = 0;                           /* absolute */
         mousedata->mouse_callback(mousedata->callbackdata, e);
+    }
+
+    /* The wheel: an event a step (up: y < 0). A few at a time, the rest at the
+       next look: the gameport's queue is short. */
+    for (steps = 0; turned && steps < 8; steps++)
+    {
+        WORD up = (turned > 0) ? 1 : -1;
+
+        e->x = 0;
+        e->y = -up;
+        e->button = vHidd_Mouse_NoButton;
+        e->type = vHidd_Mouse_WheelMotion;
+        e->flags = vHidd_Mouse_Relative;
+        mousedata->mouse_callback(mousedata->callbackdata, e);
+        mousedata->lastwheel += up;
+        turned -= up;
     }
 
     if (buttons != mousedata->buttons)
@@ -143,6 +162,7 @@ OOP_Object *IdaMouse__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New *
         /* Start from where Ida's counters are now */
         data->lastx = ida_read(IDA_MOUSEX);
         data->lasty = ida_read(IDA_MOUSEY);
+        data->lastwheel = ida_read(IDA_WHEEL);
         data->buttons = ida_read(IDA_BUTTONS) & 7;
         data->lasttablet = ida_read(IDA_TABLET);
 

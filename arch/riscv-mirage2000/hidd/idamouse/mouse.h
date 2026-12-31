@@ -27,6 +27,7 @@
 #define IDA_BUTTONS     0x18    /* bit 0 left, 1 right, 2 middle */
 #define IDA_TABLET      0x1C    /* bit 31 VALID, bits 26:16 y, 11:0 x: a tablet's place on the 1080p picture */
 #define IDA_TABLET_VALID (1UL << 31)
+#define IDA_WHEEL       0x28    /* bits 15:0: the sum of the wheel's steps, + away from the user */
 
 /* Iris's SCALE register: how many times the shown screen's pixels are repeated
    (bits 3:0 across, 19:16 down), to turn a place on the picture into a pixel of
@@ -74,6 +75,7 @@ struct mouse_data
     struct pHidd_Mouse_ExtEvent event;
     UWORD buttons;
     UWORD lastx, lasty;                 /* Ida's counters at the last look */
+    UWORD lastwheel;                    /* the wheel's steps passed on so far */
     ULONG lasttablet;                   /* Ida's TABLET at the last look */
 };
 
