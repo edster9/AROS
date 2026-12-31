@@ -2,14 +2,20 @@
 
 include $(SRCDIR)/config/aros.cfg
 
-#MM- workbench-tools : workbench-tools-miragemark workbench-tools-miragemark-icon
+#MM- workbench-tools : workbench-tools-miragemark workbench-tools-miragemark3d workbench-tools-miragemark-icon
 #MM workbench-tools-miragemark : includes linklibs
 
 %build_prog mmake=workbench-tools-miragemark \
     progname=MirageMark targetdir=$(AROS_TOOLS) \
     files=MirageMark uselibs="m"
 
-%build_icons mmake=workbench-tools-miragemark-icon icons=MirageMark \
+#MM workbench-tools-miragemark3d : includes linklibs workbench-libs-gl-includes workbench-libs-gl-linklib
+
+%build_prog mmake=workbench-tools-miragemark3d \
+    progname=MirageMark3D targetdir=$(AROS_TOOLS) \
+    files=MirageMark3D uselibs="GL m"
+
+%build_icons mmake=workbench-tools-miragemark-icon icons="MirageMark MirageMark3D" \
     dir=$(AROS_TOOLS)
 
 %common
