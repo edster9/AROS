@@ -103,7 +103,12 @@ void InternalPutMsgType(struct MsgPort *port, struct Message *message, UBYTE typ
     sigtask = port->mp_SigTask;
     AddTail(&port->mp_MsgList, &message->mn_Node);
     if (type)
+#if defined(__AROSEXEC_SMP__)
         __atomic_store_n(&message->mn_Node.ln_Type, type, __ATOMIC_RELEASE);
+#else
+        /* Under Disable() that's enough; a release store costs a fence on some CPUs */
+        *(volatile UBYTE *)&message->mn_Node.ln_Type = type;
+#endif
     D(bug("[EXEC] PutMsg: Port MsgList->lh_TailPred =  0x%p\n", port->mp_MsgList.lh_TailPred);)
 #if defined(__AROSEXEC_SMP__)
     /*
