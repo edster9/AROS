@@ -55,6 +55,8 @@ SIPTR Raw_Read(APTR buff, SIPTR len, SIPTR *err)
 {
     SIPTR actual = 0;
     UBYTE *cp = buff;
+    /* Asking again and again must not keep the other tasks from their work */
+    BYTE pri = SetTaskPri(FindTask(NULL), -20);
 
     D(bug("%s: buff=%p, len=%d\n", __func__, buff, len));
     while (actual < len) {
@@ -89,6 +91,7 @@ SIPTR Raw_Read(APTR buff, SIPTR len, SIPTR *err)
         }
     }
 
+    SetTaskPri(FindTask(NULL), pri);
     *err = 0;
     return actual;
 }

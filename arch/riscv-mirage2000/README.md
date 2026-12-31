@@ -23,7 +23,7 @@ It is `riscv-virt` (QEMU's virt machine) adapted to the Mirage 2000 board. The R
 | storage | none | the SD card, through its SPI port: `sdspi.device` (`devs/sdspi`); partition.library and fat-handler in the image |
 | input | none | the keyboard and the mouse on Ida, the Mirage 2000's I/O chip: `idakbd.hidd`, `idamouse.hidd` (`hidd/idakbd`, `hidd/idamouse`) |
 
-Three images are built, each with its own kernel command line (a `--defsym` picks one of the strings in
+Several images are built, each with its own kernel command line (a `--defsym` picks one of the strings in
 `kernel/kernel_startup.c`):
 
 - `core.elf` (`make kernel-mirage2000-riscv`): the Kickstart. The kernel with DOS, `timer.device`, the shell and
@@ -32,6 +32,9 @@ Three images are built, each with its own kernel command line (a `--defsym` pick
   With no disk, DOS opens its boot console in a window on Iris's 960 x 540 screen, with the shell's prompt.
 - `core-shell.elf` (the same target): the same image with `econsole` on its command line: with no disk, DOS
   boots from `ECON:` (the emergency console, on the UART) to the shell.
+- `core-remote.elf` (the same target): the normal boot plus a second shell on the UART (`serialshell`), and Ctrl-P
+  there sends a picture of the screen (`sw/tools/boardshell.py` in the Mirage 2000 repository makes a PNG of it).
+- `core-prof.elf` (the same target): the normal boot with a sampling profiler that reports on the UART.
 - `core-tests.elf` (`make kernel-mirage2000-riscv-tests`): the kernel alone; it runs the kernel self-tests
   (scheduler, FPU across task switches, `Disable()`, cache clearing, pre-emption) and reports on the UART.
 

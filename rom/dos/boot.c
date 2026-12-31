@@ -300,6 +300,24 @@ void __dos_Boot(struct DosLibrary *DOSBase, ULONG BootFlags, UBYTE Flags)
         shellseg = findseg_shell(TRUE, DOSBase);
 #endif
 
+    if (BootFlags & BF_SERIAL_SHELL) {
+        /* For work from another computer: the boot goes on as always */
+        BPTR sis = Open("ECON:", MODE_OLDFILE);
+        BPTR sos = sis ? OpenFromLock(DupLockFromFH(sis)) : BNULL;
+
+        if (sis && SystemTags(NULL,
+                       NP_Name, "Serial Shell",
+                       SYS_Background, FALSE,
+                       SYS_Asynch, TRUE,
+                       SYS_Input, sis,
+                       SYS_Output, sos,
+                       TAG_END) == -1) {
+            Close(sis);
+            if (sos)
+                Close(sos);
+        }
+    }
+
     if (BootFlags & BF_EMERGENCY_CONSOLE) {
         D(bug("[DOS] %s:     (emergency console)\n", __func__);)
         BootFlags |= BF_NO_STARTUP_SEQUENCE;

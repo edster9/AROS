@@ -16,5 +16,7 @@
 #define BF_EMERGENCY_CONSOLE   0x0008    /* Use emergency console */
 #define BF_NO_BOOT_REQUESTERS  0x0010    /* Boot shell runs with DOS requesters
                                             suppressed (pr_WindowPtr = -1) */
+#define BF_SERIAL_SHELL        0x0020    /* A second shell on the emergency
+                                            console, next to a normal boot */
 
 #endif /* DOSBOOT_BOOTFLAGS_H */
