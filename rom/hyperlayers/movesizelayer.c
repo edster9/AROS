@@ -69,6 +69,7 @@
   struct Region * newshape, * oldshape, r, cutnewshape, cutocclude;
   struct Region *clipregion, *olddamage = NULL;
   struct Rectangle rectw, recth;
+  BOOL direct = FALSE;
 
   InitRegion(&r);
   InitRegion(&cutnewshape);
@@ -220,6 +221,32 @@
     _l = _l->back;
   }
 //kprintf("%s called for layer %p, first = %p!\n",__FUNCTION__,l,first);
+
+  /*
+   * The usual case, a window dragged about on top of the others: all of the
+   * layer is on the screen, and stays so (a plain rectangle: a shape hook, as
+   * every window has, was asked above). Then its pixels are copied once,
+   * straight to their new place (instead of into a backing bitmap and out of
+   * it again), and what it uncovers is repaired sooner.
+   */
+  if (first == l && 0 == dw && 0 == dh && IS_VISIBLE(l) &&
+      !IS_SUPERREFRESH(l) && !IS_COMPOSITED(l) && !IS_TRANSLUCENT(l) &&
+      NULL == l->shaperegion &&
+      NULL != l->ClipRect && NULL == l->ClipRect->Next && NULL == l->ClipRect->lobs &&
+      l->ClipRect->bounds.MinX == l->bounds.MinX && l->ClipRect->bounds.MinY == l->bounds.MinY &&
+      l->ClipRect->bounds.MaxX == l->bounds.MaxX && l->ClipRect->bounds.MaxY == l->bounds.MaxY &&
+      NULL != cutnewshape.RegionRectangle && NULL == cutnewshape.RegionRectangle->Next &&
+      cutnewshape.bounds.MinX == newshape->bounds.MinX && cutnewshape.bounds.MinY == newshape->bounds.MinY &&
+      cutnewshape.bounds.MaxX == newshape->bounds.MaxX && cutnewshape.bounds.MaxY == newshape->bounds.MaxY)
+  {
+    struct Region hidden;
+
+    /* ... and no layer in front of it covers the new place */
+    InitRegion(&hidden);
+    if (SetRegion(&cutnewshape, &hidden) && ClearRegionRegion(&r, &hidden))
+      direct = IS_EMPTYREGION(&hidden);
+    ClearRegion(&hidden);
+  }
   
   /*
    * First back up parts of layers that are behind the layer
@@ -242,9 +269,20 @@
   oldshape = l->shape;
   l->shape = newshape;
 
+  if (direct)
+  {
+    LONG x = l->bounds.MinX, y = l->bounds.MinY;
+
+    _TranslateRect(&l->bounds, dx, dy);
+    _TranslateRect(&l->ClipRect->bounds, dx, dy);
+    BltBitMap(l->rp->BitMap, x, y, l->rp->BitMap, l->bounds.MinX, l->bounds.MinY,
+              l->bounds.MaxX - l->bounds.MinX + 1, l->bounds.MaxY - l->bounds.MinY + 1,
+              0x0c0, 0xff, NULL);
+  }
+
   _l = l;
  
-  while (1)
+  while (!direct)
   {
     struct ClipRect * cr;
 
@@ -309,7 +347,7 @@ kprintf("\t\t%s: BACKING up parts of THE LAYER TO BE MOVED!\n",
    */
   _l = first;
 
-  while (1)
+  while (!direct)
   {
     if (IS_VISIBLE(_l))
     {

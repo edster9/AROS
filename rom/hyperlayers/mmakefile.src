@@ -6,6 +6,11 @@ USER_CPPFLAGS := \
                -DUSE_EXEC_DEBUG \
 	       -D__UTILITY_NOLIBBASE__ \
 	       -D__GRAPHICS_NOLIBBASE__
+# One backing bitmap per smart refresh layer (layers_intern.h): much less copying
+# when windows move, for more memory
+ifeq ($(ARCH),mirage2000)
+USER_CPPFLAGS += -DLAYERS_BACKING_SURFACE=1
+endif
 USER_LDFLAGS := -static
 
 FILES	  := basicfuncs createlayertaglist movelayerz
