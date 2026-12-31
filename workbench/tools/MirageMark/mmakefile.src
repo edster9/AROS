@@ -1,0 +1,15 @@
+# Copyright (C) 2026, The AROS Development Team. All rights reserved.
+
+include $(SRCDIR)/config/aros.cfg
+
+#MM- workbench-tools : workbench-tools-miragemark workbench-tools-miragemark-icon
+#MM workbench-tools-miragemark : includes linklibs
+
+%build_prog mmake=workbench-tools-miragemark \
+    progname=MirageMark targetdir=$(AROS_TOOLS) \
+    files=MirageMark uselibs="m"
+
+%build_icons mmake=workbench-tools-miragemark-icon icons=MirageMark \
+    dir=$(AROS_TOOLS)
+
+%common
