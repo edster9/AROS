@@ -1,11 +1,14 @@
 /*
     Copyright (c) 2026, The AROS Development Team. All rights reserved.
 
-    Desc: sdspi.device: the Mirage 2000's SD card, through its SPI port.
+    Desc: sdspi.device: the Mirage 2000's SD card.
 
-    The card is spoken to in SPI mode, as the Mirage 2000's boot ROM does
-    (sw/boot/boot.c there): CMD0, CMD8, ACMD41 and CMD58 to start it, CMD9
-    for its size, CMD17 and CMD24 for one 512-byte block at a time. At start-up
+    The card is spoken to in its native mode, over four data wires (it was SPI
+    until the machine got a controller for this, hence the device's name). It's
+    started again from the beginning, though the boot ROM has used it: CMD0,
+    CMD8, ACMD41, CMD2 and CMD3 (it takes an address), CMD9 (its size), CMD7,
+    ACMD6 (four wires), CMD6 (high speed). Then CMD18 and CMD25 move as many
+    blocks as asked for, until CMD12. At start-up
     the whole card is offered to DOS as a disk with no file system of its own
     (MakeDosNode, AddBootNode), and dosboot's partition scan mounts the
     partitions on it (a FAT32 card formatted on a PC: fat-handler).
@@ -34,214 +37,99 @@
 #include LC_LIBDEFS_FILE
 
 /* ---------------------------------------------------------------- */
-/* SPI and the card                                                  */
+/* The card                                                          */
 /* ---------------------------------------------------------------- */
 
-static inline void spi_write(ULONG reg, ULONG value)
+static inline void sd_put(ULONG reg, ULONG value)
 {
     *(volatile ULONG *)(SDSPI_BASE + reg) = value;
 }
 
-static inline ULONG spi_read(ULONG reg)
+static inline ULONG sd_get(ULONG reg)
 {
     return *(volatile ULONG *)(SDSPI_BASE + reg);
 }
 
-/* Send a byte, and take the one that came back at the same time. */
-static UBYTE xfer(UBYTE out)
+/* A command. 0: answered (or it has no answer); else SDSPI_NONE, SDSPI_SUM. */
+static ULONG sd_cmd(ULONG cmd, ULONG arg)
 {
-    ULONG d;
+    ULONG s;
 
-    spi_write(SDSPI_DATA, out);
-    while ((d = spi_read(SDSPI_DATA)) & SDSPI_BUSY)
+    sd_put(SDSPI_ARG, arg);
+    sd_put(SDSPI_CMD, cmd);
+    while ((s = sd_get(SDSPI_CMD)) & SDSPI_BUSY)
         ;
-    return d & 0xFF;
+    return s & (SDSPI_NONE | SDSPI_SUM);
 }
 
-/* A command; its first answer byte (R1: 0 = all right, bit 0 = still idle). */
-static UBYTE sd_cmd(UBYTE cmd, ULONG arg, UBYTE crc)
+/* The 32 bits that an answer carries */
+static ULONG sd_value(void)
 {
-    UBYTE r = 0xFF;
-    int i;
-
-    xfer(0xFF);                     /* a byte of quiet before each command */
-    xfer(0x40 | cmd);
-    xfer(arg >> 24);
-    xfer(arg >> 16);
-    xfer(arg >> 8);
-    xfer(arg);
-    xfer(crc);                      /* only CMD0 and CMD8 check it in SPI mode */
-    for (i = 0; i < 16 && (r & 0x80); i++)
-        r = xfer(0xFF);
-    return r;
+    return (sd_get(SDSPI_ANSWER + 4) << 24) | (sd_get(SDSPI_ANSWER) >> 8);
 }
 
-/* Wait for a data block's start token ($FE); FALSE on an error token or none. */
-static BOOL sd_token(void)
+/* The card holds a data wire low while it's busy; up to 250 ms when it writes.
+   (Each look takes a quarter of a microsecond or so.) */
+static BOOL sd_ready(void)
 {
     ULONG i;
-    UBYTE t = 0xFF;
 
-    for (i = 0; i < 200000 && t == 0xFF; i++)
-        t = xfer(0xFF);
-    return t == 0xFE;
-}
-
-/* Wake the card and bring it to full speed. Its size from the CSD. */
-static BOOL sd_start(struct SDSPIBase *base)
-{
-    UBYTE r7[4], ocr[4], csd[16];
-    UBYTE r;
-    ULONG i;
-
-    if (!(spi_read(SDSPI_CTRL) & SDSPI_PRESENT))
-    {
-        D(bug("[sdspi] no card\n"));
-        return FALSE;
-    }
-
-    spi_write(SDSPI_DIVIDER, SDSPI_DIV_SLOW);
-    spi_write(SDSPI_CTRL, 0);
-    for (i = 0; i < 10; i++)        /* 80 clocks with the card not selected: wake up */
-        xfer(0xFF);
-    spi_write(SDSPI_CTRL, SDSPI_CS);
-
-    if (sd_cmd(0, 0, 0x95) != 0x01)
-    {
-        bug("[sdspi] the card doesn't answer CMD0\n");
-        goto fail;
-    }
-    if (sd_cmd(8, 0x1AA, 0x87) != 0x01)
-    {
-        bug("[sdspi] an SD 1.x card: not supported\n");
-        goto fail;
-    }
-    for (i = 0; i < 4; i++)
-        r7[i] = xfer(0xFF);
-    if (r7[3] != 0xAA)
-        goto fail;
-
-    for (i = 0, r = 0x01; i < 100000 && r != 0x00; i++)
-    {
-        sd_cmd(55, 0, 0x01);
-        r = sd_cmd(41, 0x40000000, 0x01);   /* we take high-capacity cards */
-    }
-    if (r != 0x00)
-    {
-        bug("[sdspi] the card doesn't finish starting (ACMD41)\n");
-        goto fail;
-    }
-
-    if (sd_cmd(58, 0, 0x01) != 0x00)
-        goto fail;
-    for (i = 0; i < 4; i++)
-        ocr[i] = xfer(0xFF);
-    base->blockaddr = (ocr[0] & 0x40) != 0;     /* CCS: SDHC or SDXC */
-    if (!base->blockaddr && sd_cmd(16, SDSPI_BLOCK, 0x01) != 0x00)
-        goto fail;
-
-    spi_write(SDSPI_DIVIDER, SDSPI_DIV_FAST);
-
-    /* The size: CSD version 2 (SDHC, SDXC): (C_SIZE + 1) x 512 KB;
-       version 1: (C_SIZE + 1) x 2^(C_SIZE_MULT + 2) x 2^READ_BL_LEN bytes */
-    if (sd_cmd(9, 0, 0x01) != 0x00 || !sd_token())
-        goto fail;
-    for (i = 0; i < 16; i++)
-        csd[i] = xfer(0xFF);
-    xfer(0xFF);                     /* the CRC */
-    xfer(0xFF);
-    if ((csd[0] >> 6) == 1)
-    {
-        ULONG c_size = ((ULONG)(csd[7] & 0x3F) << 16) | ((ULONG)csd[8] << 8) | csd[9];
-
-        base->blocks = (c_size + 1) * 1024;
-    }
-    else
-    {
-        ULONG c_size = ((ULONG)(csd[6] & 0x03) << 10) | ((ULONG)csd[7] << 2) | (csd[8] >> 6);
-        ULONG mult = ((csd[9] & 0x03) << 1) | (csd[10] >> 7);
-        ULONG bl_len = csd[5] & 0x0F;
-
-        base->blocks = ((c_size + 1) << (mult + 2)) << bl_len >> 9;
-    }
-
-    spi_write(SDSPI_CTRL, 0);
-    xfer(0xFF);                     /* lets the card let go of MISO */
-    return base->blocks != 0;
-
-fail:
-    spi_write(SDSPI_CTRL, 0);
-    xfer(0xFF);
+    for (i = 0; i < 4000000; i++)
+        if (!(sd_get(SDSPI_DATA) & SDSPI_HOLD))
+            return TRUE;
     return FALSE;
 }
 
-static BOOL sd_read(struct SDSPIBase *base, ULONG block, UBYTE *dst)
+/* Wait for a block (or an error). TRUE: at least one is in the queue. */
+static BOOL sd_block(void)
 {
-    BOOL ok = FALSE;
-    ULONG i;
+    ULONG i, state;
 
-    spi_write(SDSPI_CTRL, SDSPI_CS);
-    if (sd_cmd(17, base->blockaddr ? block : block * SDSPI_BLOCK, 0x01) == 0x00 && sd_token())
+    for (i = 0; i < 1000000; i++)       /* (a card may take 100 ms) */
     {
-        for (i = 0; i < SDSPI_BLOCK; i++)
-            dst[i] = xfer(0xFF);
-        xfer(0xFF);                 /* the CRC (not checked) */
-        xfer(0xFF);
-        ok = TRUE;
+        state = sd_get(SDSPI_DATA);
+        if (state & (SDSPI_WAITING | SDSPI_ERROR))
+            return (state & SDSPI_WAITING) != 0;
     }
-    spi_write(SDSPI_CTRL, 0);
-    xfer(0xFF);
-    return ok;
+    return FALSE;
 }
 
-/* Older hardware has no block collector: its STREAM register always reads 0 */
-static BOOL sd_has_collector(void)
+/* The end of a transfer of many blocks. */
+static BOOL sd_stop(void)
 {
-    BOOL there;
+    BOOL ok;
 
-    spi_write(SDSPI_CTRL, 0);           /* the card isn't listening */
-    spi_write(SDSPI_STREAM, SDSPI_RUN);
-    there = (spi_read(SDSPI_STREAM) & SDSPI_RUN) != 0;
-    spi_write(SDSPI_STREAM, 0);
-    while (spi_read(SDSPI_DATA) & SDSPI_BUSY)
-        ;
-    return there;
+    sd_put(SDSPI_DATA, 0);
+    ok = sd_cmd(12 | SDSPI_REPLY, 0) == 0;
+    return sd_ready() && ok;
 }
 
-/*
- * Many blocks with one command (CMD18): the controller takes them in and checks
- * their checksums, 4 bytes come out at a time. Returns how many blocks arrived.
- */
-static ULONG sd_read_many(struct SDSPIBase *base, ULONG block, UBYTE *dst, ULONG count)
+/* Blocks from the card, as many as arrive well. dst == NULL: they're only counted. */
+static ULONG sd_read(struct SDSPIBase *base, ULONG block, UBYTE *dst, ULONG count)
 {
-    ULONG got = 0, state, i;
+    ULONG got = 0, i;
 
-    spi_write(SDSPI_CTRL, SDSPI_CS);
-    if (sd_cmd(18, base->blockaddr ? block : block * SDSPI_BLOCK, 0x01) == 0x00)
-    {
-        spi_write(SDSPI_STREAM, SDSPI_RUN);
-        while (got < count)
+    sd_put(SDSPI_DATA, SDSPI_READ);     /* listening before the card is asked */
+    if (sd_cmd(18 | SDSPI_REPLY, base->blockaddr ? block : block * SDSPI_BLOCK) == 0)
+        for (; got < count && sd_block(); got++)
         {
-            /* (a card may take 100 ms; each look takes a quarter of a microsecond or so) */
-            for (i = 0; i < 1000000; i++)
+            if (!dst)
             {
-                state = spi_read(SDSPI_STREAM);
-                if (state & (SDSPI_WAITING | SDSPI_ERROR))
-                    break;
+                for (i = 0; i < SDSPI_BLOCK / 4; i++)
+                    sd_get(SDSPI_QUEUE);
+                continue;
             }
-            if (!(state & SDSPI_WAITING))
-                break;
             if (((IPTR)dst & 3) == 0)
             {
                 ULONG *d = (ULONG *)dst;
 
                 for (i = 0; i < SDSPI_BLOCK / 4; i++)
-                    d[i] = spi_read(SDSPI_WORD);
+                    d[i] = sd_get(SDSPI_QUEUE);
             }
             else
                 for (i = 0; i < SDSPI_BLOCK; i += 4)
                 {
-                    ULONG w = spi_read(SDSPI_WORD);
+                    ULONG w = sd_get(SDSPI_QUEUE);
 
                     dst[i] = w;
                     dst[i + 1] = w >> 8;
@@ -249,55 +137,194 @@ static ULONG sd_read_many(struct SDSPIBase *base, ULONG block, UBYTE *dst, ULONG
                     dst[i + 3] = w >> 24;
                 }
             dst += SDSPI_BLOCK;
-            got++;
         }
-        spi_write(SDSPI_STREAM, 0);
-        while (spi_read(SDSPI_DATA) & SDSPI_BUSY)
-            ;
-
-        /* "Stop": the byte after the command means nothing; then the card's answer,
-           and it may be busy for a moment (it holds the line low) */
-        xfer(0xFF);
-        xfer(0x40 | 12);
-        for (i = 0; i < 4; i++)
-            xfer(0);
-        xfer(0x01);
-        xfer(0xFF);
-        for (i = 0; i < 16 && (xfer(0xFF) & 0x80); i++)
-            ;
-        for (i = 0; i < 1000000 && xfer(0xFF) != 0xFF; i++)
-            ;
-    }
-    spi_write(SDSPI_CTRL, 0);
-    xfer(0xFF);
+    sd_stop();
     return got;
 }
 
-static BOOL sd_write(struct SDSPIBase *base, ULONG block, const UBYTE *src)
+/* Blocks to the card. TRUE: it took every one of them, and has written them. */
+static BOOL sd_write(struct SDSPIBase *base, ULONG block, const UBYTE *src, ULONG count)
 {
-    BOOL ok = FALSE;
-    ULONG i;
+    ULONG done, i, state = 0;
 
-    spi_write(SDSPI_CTRL, SDSPI_CS);
-    if (sd_cmd(24, base->blockaddr ? block : block * SDSPI_BLOCK, 0x01) == 0x00)
+    if (sd_cmd(25 | SDSPI_REPLY, base->blockaddr ? block : block * SDSPI_BLOCK) != 0)
     {
-        xfer(0xFF);
-        xfer(0xFE);                 /* the start token */
-        for (i = 0; i < SDSPI_BLOCK; i++)
-            xfer(src[i]);
-        xfer(0xFF);                 /* a CRC the card doesn't check */
-        xfer(0xFF);
-        if ((xfer(0xFF) & 0x1F) == 0x05)    /* data accepted */
+        sd_stop();                      /* (it may have understood after all) */
+        return FALSE;
+    }
+    sd_put(SDSPI_DATA, SDSPI_WRITE);
+    for (done = 0; done < count; done++)
+    {
+        for (i = 0; i < 4000000; i++)   /* room for one more? */
         {
-            /* the card holds MISO low while it writes */
-            for (i = 0; i < 1000000 && xfer(0xFF) != 0xFF; i++)
-                ;
-            ok = TRUE;
+            state = sd_get(SDSPI_DATA);
+            if ((state & SDSPI_ERROR) || (state & SDSPI_WAITING) < (4UL << 4))
+                break;
+        }
+        if ((state & SDSPI_ERROR) || i == 4000000)
+            break;
+        if (((IPTR)src & 3) == 0)
+        {
+            const ULONG *s = (const ULONG *)src;
+
+            for (i = 0; i < SDSPI_BLOCK / 4; i++)
+                sd_put(SDSPI_QUEUE, s[i]);
+        }
+        else
+            for (i = 0; i < SDSPI_BLOCK; i += 4)
+                sd_put(SDSPI_QUEUE, src[i] | ((ULONG)src[i + 1] << 8) |
+                                    ((ULONG)src[i + 2] << 16) | ((ULONG)src[i + 3] << 24));
+        src += SDSPI_BLOCK;
+    }
+    if (done == count)
+        for (i = 0; i < 4000000; i++)
+        {
+            state = sd_get(SDSPI_DATA);
+            if (state & (SDSPI_ERROR | SDSPI_WRITTEN))
+                break;
+        }
+    if (!sd_stop() || done < count || (state & (SDSPI_ERROR | SDSPI_WRITTEN)) != SDSPI_WRITTEN)
+        return FALSE;
+    /* It took them all, but did it store them? (Its status: protected, worn out, ...) */
+    return sd_cmd(13 | SDSPI_REPLY, base->rca) == 0 && !(sd_value() & SDSPI_TROUBLE);
+}
+
+/* CMD6: high speed, if the card can. Its answer is a block of 64 bytes. */
+static BOOL sd_high_speed(void)
+{
+    ULONG w[16], i;
+    BOOL ok = FALSE;
+
+    sd_put(SDSPI_DATA, SDSPI_READ | SDSPI_SMALL);
+    if (sd_cmd(6 | SDSPI_REPLY, 0x80FFFFF1) == 0 && sd_block())
+    {
+        for (i = 0; i < 16; i++)
+            w[i] = sd_get(SDSPI_QUEUE);
+        ok = (w[4] & 0x0F) == 1;        /* byte 16: what group 1 is set to now */
+    }
+    sd_put(SDSPI_DATA, 0);
+    return ok;
+}
+
+/*
+ * 37 MHz: a bit is on the wire for four of the controller's clocks, and it takes
+ * about as long to get here. So try each moment to look at the wires, with blocks
+ * whose checksums tell, and take the middle of those that work.
+ */
+static BOOL sd_find_sample(struct SDSPIBase *base)
+{
+    ULONG good = 0, s, run = 0, longest = 0, best = 0;
+
+    for (s = 0; s < 8; s++)
+    {
+        sd_put(SDSPI_CTRL, SDSPI_TOP | SDSPI_SAMPLE(s) | SDSPI_WIDE);
+        if (sd_read(base, 0, NULL, 16) == 16)
+            good |= 1UL << s;
+        sd_put(SDSPI_CTRL, base->safe); /* whatever happened: quiet again */
+        sd_cmd(12 | SDSPI_REPLY, 0);    /* (no answer if it has stopped already) */
+        sd_ready();
+    }
+    for (s = 0; s < 8; s++)
+    {
+        run = (good & (1UL << s)) ? run + 1 : 0;
+        if (run > longest)
+        {
+            longest = run;
+            best = s - run / 2;
         }
     }
-    spi_write(SDSPI_CTRL, 0);
-    xfer(0xFF);
-    return ok;
+    bug("[sdspi] 37 MHz: moments that work %02lx, taking %lu\n", good, best);
+    if (longest < 2)
+        return FALSE;
+    base->ctrl = SDSPI_TOP | SDSPI_SAMPLE(best) | SDSPI_WIDE;
+    return TRUE;
+}
+
+/* Wake the card and bring it to full speed. Its size from the CSD. */
+static BOOL sd_start(struct SDSPIBase *base)
+{
+    ULONG csd[4];
+    ULONG ocr = 0, i;
+
+    if ((sd_get(SDSPI_DATA) >> 16) != SDSPI_NAME)
+    {
+        bug("[sdspi] this machine's SD card controller is an older one\n");
+        return FALSE;
+    }
+    if (!(sd_get(SDSPI_CTRL) & SDSPI_PRESENT))
+    {
+        D(bug("[sdspi] no card\n"));
+        return FALSE;
+    }
+
+    sd_put(SDSPI_DATA, 0);
+    sd_put(SDSPI_CTRL, SDSPI_SLOW);
+    for (i = 0; i < 8000; i++)          /* 74 clocks or more to wake it: 185 microseconds */
+        sd_get(SDSPI_DATA);
+
+    sd_cmd(0, 0);                       /* "start again": it has no answer */
+    if (sd_cmd(8 | SDSPI_REPLY, 0x1AA) != 0 || (sd_value() & 0xFFF) != 0x1AA)
+    {
+        bug("[sdspi] no card, or an SD 1.x one (not supported)\n");
+        goto fail;
+    }
+    for (i = 0; i < 5000 && !(ocr >> 31); i++)      /* (up to a second) */
+    {
+        if (sd_cmd(55 | SDSPI_REPLY, 0) != 0)
+            continue;
+        /* we take high-capacity cards. (This answer has no checksum.) */
+        if (!(sd_cmd(41 | SDSPI_REPLY, 0x40FF8000) & SDSPI_NONE))
+            ocr = sd_value();
+    }
+    if (!(ocr >> 31))
+    {
+        bug("[sdspi] the card doesn't finish starting (ACMD41)\n");
+        goto fail;
+    }
+    base->blockaddr = (ocr >> 30) & 1;              /* CCS: SDHC or SDXC */
+
+    if (sd_cmd(2 | SDSPI_REPLY | SDSPI_LONG, 0) != 0 || sd_cmd(3 | SDSPI_REPLY, 0) != 0)
+        goto fail;
+    base->rca = sd_value() & 0xFFFF0000;
+
+    /* The size: CSD version 2 (SDHC, SDXC): (C_SIZE + 1) x 512 KB;
+       version 1: (C_SIZE + 1) x 2^(C_SIZE_MULT + 2) x 2^READ_BL_LEN bytes.
+       (csd[n]: its bits 32n + 31 .. 32n) */
+    if (sd_cmd(9 | SDSPI_REPLY | SDSPI_LONG, base->rca) != 0)
+        goto fail;
+    for (i = 0; i < 4; i++)
+        csd[i] = sd_get(SDSPI_ANSWER + 4 * i);
+    if ((csd[3] >> 30) == 1)
+        base->blocks = ((((csd[2] & 0x3F) << 16) | (csd[1] >> 16)) + 1) * 1024;
+    else
+    {
+        ULONG c_size = ((csd[2] & 0x3FF) << 2) | (csd[1] >> 30);
+        ULONG mult = (csd[1] >> 15) & 7;
+        ULONG bl_len = (csd[2] >> 16) & 0x0F;
+
+        base->blocks = ((c_size + 1) << (mult + 2)) << bl_len >> 9;
+    }
+
+    if (sd_cmd(7 | SDSPI_REPLY, base->rca) != 0 || !sd_ready())
+        goto fail;
+    if (!base->blockaddr && sd_cmd(16 | SDSPI_REPLY, SDSPI_BLOCK) != 0)
+        goto fail;
+    if (sd_cmd(55 | SDSPI_REPLY, base->rca) != 0 || sd_cmd(6 | SDSPI_REPLY, 2) != 0)
+        goto fail;
+    base->ctrl = base->safe = SDSPI_NORMAL | SDSPI_WIDE;
+    sd_put(SDSPI_CTRL, base->ctrl);
+    if (sd_high_speed())
+    {
+        base->ctrl = base->safe = SDSPI_HIGH | SDSPI_WIDE;
+        sd_put(SDSPI_CTRL, base->ctrl);
+        sd_find_sample(base);
+        sd_put(SDSPI_CTRL, base->ctrl);
+    }
+    return base->blocks != 0;
+
+fail:
+    sd_put(SDSPI_CTRL, 185);            /* its clock stops */
+    return FALSE;
 }
 
 /* ---------------------------------------------------------------- */
@@ -340,8 +367,9 @@ static void AddCard(struct SDSPIBase *base)
     if (devnode)
     {
         AddBootNode(0, 0, devnode, NULL);
-        bug("[sdspi] SD card: %lu MB (%s)\n", base->blocks / 2048,
-            base->blockaddr ? "SDHC/SDXC" : "SDSC");
+        bug("[sdspi] SD card: %lu MB (%s), %s MHz x 4\n", base->blocks / 2048,
+            base->blockaddr ? "SDHC/SDXC" : "SDSC",
+            (base->ctrl & SDSPI_DIVIDER) == 1 ? "37" : "25");
     }
     CloseLibrary(ExpansionBase);
 }
@@ -352,7 +380,6 @@ static int GM_UNIQUENAME(Init)(LIBBASETYPEPTR LIBBASE)
     NEWLIST(&LIBBASE->changeints);
 
     LIBBASE->present = sd_start(LIBBASE);
-    LIBBASE->collector = LIBBASE->present && sd_has_collector();
     if (LIBBASE->present)
         AddCard(LIBBASE);
     return TRUE;
@@ -373,12 +400,12 @@ static int GM_UNIQUENAME(Open)(LIBBASETYPEPTR LIBBASE, struct IOExtTD *iotd, ULO
 ADD2INITLIB(GM_UNIQUENAME(Init), 0)
 ADD2OPENDEV(GM_UNIQUENAME(Open), 0)
 
-/* Read or write io_Length bytes at a byte offset, 512 at a time. */
+/* Read or write io_Length bytes at a byte offset. */
 static BYTE Transfer(struct SDSPIBase *base, struct IOExtTD *iotd, UQUAD offset, BOOL write)
 {
     UBYTE *buf = iotd->iotd_Req.io_Data;
     ULONG len = iotd->iotd_Req.io_Length;
-    ULONG block, done;
+    ULONG block, done, tries;
 
     iotd->iotd_Req.io_Actual = 0;
     if (!base->present)
@@ -391,31 +418,35 @@ static BYTE Transfer(struct SDSPIBase *base, struct IOExtTD *iotd, UQUAD offset,
     block = offset / SDSPI_BLOCK;
     ObtainSemaphore(&base->lock);
     done = 0;
-    if (!write && base->collector)
+    /* What didn't go well is done again, the later times at the speed that always works */
+    for (tries = 0; tries < 6 && done < len; tries++)
     {
-        ULONG tries;
+        ULONG count = (len - done) / SDSPI_BLOCK;
 
-        /* What a wrong checksum or a slow answer cut short is asked for again, a few
-           times; then block by block below, which also finds the one that fails */
-        for (tries = 0; tries < 4 && done < len; tries++)
+        if (tries == 3)
+            sd_put(SDSPI_CTRL, base->safe);
+        if (write)
         {
-            ULONG got = sd_read_many(base, block, buf + done, (len - done) / SDSPI_BLOCK);
+            if (sd_write(base, block, buf + done, count))
+                done = len;
+        }
+        else
+        {
+            ULONG got = sd_read(base, block, buf + done, count);
 
             block += got;
             done += got * SDSPI_BLOCK;
-            if (done < len)
-                bug("[sdspi] block %lu didn't arrive well: again\n", block);
         }
+        if (done < len)
+            bug("[sdspi] %s at block %lu didn't go well: again\n", write ? "writing" : "reading", block);
     }
-    for (; done < len; done += SDSPI_BLOCK, block++)
+    if (tries > 3)
+        sd_put(SDSPI_CTRL, base->ctrl);
+    if (done < len)
     {
-        if (!(write ? sd_write(base, block, buf + done) : sd_read(base, block, buf + done)))
-        {
-            ReleaseSemaphore(&base->lock);
-            iotd->iotd_Req.io_Actual = done;
-            D(bug("[sdspi] %s of block %lu failed\n", write ? "write" : "read", block));
-            return write ? TDERR_WriteProt : TDERR_NotSpecified;
-        }
+        ReleaseSemaphore(&base->lock);
+        iotd->iotd_Req.io_Actual = done;
+        return write ? TDERR_WriteProt : TDERR_NotSpecified;
     }
     ReleaseSemaphore(&base->lock);
     iotd->iotd_Req.io_Actual = len;
