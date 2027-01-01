@@ -3125,7 +3125,8 @@ D(bug("[IconList]: %s()\n", __func__));
 
         if (data->icld_LVMAttribs)
         {
-            data->icld_LVMAttribs->lvma_IconDrawer = GetIconTags
+            if (data->icld_LVMAttribs->lvma_IconDrawer == NULL)
+                data->icld_LVMAttribs->lvma_IconDrawer = GetIconTags
             (
                 "WANDERER:Icons/drawer",
                 (iconlistScreen) ? ICONGETA_Screen : TAG_IGNORE, iconlistScreen,
@@ -3142,7 +3143,8 @@ D(bug("[IconList]: %s()\n", __func__));
                 D(bug("[IconList] %s: Couldnt get drawer DiskObject! (error code = 0x%p)\n", __func__, geticon_error));
             }
 #endif
-            data->icld_LVMAttribs->lvma_IconFile = GetIconTags
+            if (data->icld_LVMAttribs->lvma_IconFile == NULL)
+                data->icld_LVMAttribs->lvma_IconFile = GetIconTags
             (
                 "WANDERER:Icons/file",
                 (iconlistScreen) ? ICONGETA_Screen : TAG_IGNORE, iconlistScreen,
@@ -3200,23 +3202,9 @@ D(bug("[IconList]: %s()\n", __func__));
 
     if ((rc = DoSuperMethodA(CLASS, obj, (Msg)message)))
     {
-        struct IconEntry *node = NULL;
-
-        ForeachNode(&data->icld_IconList, node)
-        {
-            if (node->ie_DiskObj)
-                FreeDiskObject(node->ie_DiskObj);
-            node->ie_DiskObj = NULL;
-        }
-        if (data->icld_LVMAttribs)
-        {
-            if (data->icld_LVMAttribs->lvma_IconDrawer)
-                FreeDiskObject(data->icld_LVMAttribs->lvma_IconDrawer);
-            data->icld_LVMAttribs->lvma_IconDrawer = NULL;
-            if (data->icld_LVMAttribs->lvma_IconFile)
-                FreeDiskObject(data->icld_LVMAttribs->lvma_IconFile);
-            data->icld_LVMAttribs->lvma_IconFile = NULL;
-        }
+        /* The icons stay: a window that gets a new size hides and shows its objects, and every
+           icon was read from the disk again for each step. MUIM_Cleanup frees them (they are
+           remapped for the screen, which can't change before that). */
         if ((data->icld_BufferRastPort) && (data->icld_BufferRastPort != data->icld_DisplayRastPort))
         {
             DeleteLayer(0, data->icld_BufferRastPort->Layer);
@@ -3253,6 +3241,15 @@ IPTR IconList__MUIM_Cleanup(struct IClass *CLASS, Object *obj, struct MUIP_Clean
             FreeDiskObject(node->ie_DiskObj);
             node->ie_DiskObj = NULL;
         }
+    }
+    if (data->icld_LVMAttribs)
+    {
+        if (data->icld_LVMAttribs->lvma_IconDrawer)
+            FreeDiskObject(data->icld_LVMAttribs->lvma_IconDrawer);
+        data->icld_LVMAttribs->lvma_IconDrawer = NULL;
+        if (data->icld_LVMAttribs->lvma_IconFile)
+            FreeDiskObject(data->icld_LVMAttribs->lvma_IconFile);
+        data->icld_LVMAttribs->lvma_IconFile = NULL;
     }
 
     DoMethod(_win(obj), MUIM_Window_RemEventHandler, (IPTR)&data->ehn);
