@@ -79,6 +79,7 @@ static inline ULONG iris_read(ULONG reg)
 #define BELLA_REGS          0xEF060000UL
 #define BELLA_MEMORY        0x10000000UL    /* she reaches this much of main memory */
 #define BELLA_STATUS        0x00            /* bit 0 BUSY, bits 7:4 FREE places in her queue */
+#define BELLA_CAN           0x08            /* bit 0: she can MIX and REORDER (the first Bella reads 0) */
 #define BELLA_ID            0x0C
 #define BELLA_DST           0x40            /* the first row's first byte */
 #define BELLA_STRIDES       0x44            /* from a row to the next, signed: bits 15:0 DST's, 31:16 SRC's */
@@ -91,6 +92,9 @@ static inline ULONG iris_read(ULONG reg)
                                             /* 22:20 its first row, 25:24 log2 of its rows */
 #define BELLA_PATTERN(i)    (0x60 + 4 * (i))    /* two rows of 16 pixels each, the first in bits 15:0 */
 #define BELLA_GO            0x74
+#define BELLA_BLEND         0x78            /* for MIX and REORDER: bits 7:0 the opacity, and: */
+#define BELLA_BLEND_ALPHA   (1UL << 8)      /* the source's byte 3 is its alpha */
+#define BELLA_BLEND_ORDER(o) ((ULONG)(o) << 16) /* the source's byte for each of a pixel's, 2 bits each */
 
 #define BELLA_ID_VALUE      0x42454C4CUL    /* "BELL" */
 #define BELLA_BUSY          (1UL << 0)
@@ -101,7 +105,10 @@ static inline ULONG iris_read(ULONG reg)
 #define BELLA_GO_PATTERN    (2UL << 1)      /* ... or the pattern */
 #define BELLA_GO_OPAQUE     (1UL << 3)      /* BACK where it has a 0 */
 #define BELLA_GO_INVERT     (1UL << 4)
+#define BELLA_GO_ALPHAMASK  (3UL << 1)      /* a mask of one byte a pixel: its alpha (with MIX) */
 #define BELLA_GO_BYTES(l)   ((ULONG)(l) << 5)   /* log2 of the bytes a pixel */
+#define BELLA_GO_MIX        (1UL << 9)      /* with what's there (32 bits a pixel) */
+#define BELLA_GO_REORDER    (1UL << 10)     /* the source's bytes, as BLEND says (32 bits a pixel) */
 
 #define DCACHE_SIZE         32768
 #define DCACHE_LINE         32
@@ -155,6 +162,7 @@ struct IrisGfx_staticdata
 
     UBYTE                   mainmem;            /* this Iris shows screens straight from main memory */
     UBYTE                   bella;              /* the blitter is there (and screens are in main memory) */
+    UBYTE                   bellamix;           /* ... and mixes colours */
     UBYTE                   vblank;             /* the pictures drive graphics.library's top-of-frame server */
 };
 
@@ -234,10 +242,13 @@ void IrisBlank(void);
 void IrisUpdateRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG h);
 /* irisgfx_bella.c: TRUE if she has drawn it */
 BOOL BellaPresent(void);
+BOOL BellaMixes(void);
 BOOL BellaFillRect(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_DrawRect *msg);
 BOOL BellaPutTemplate(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutTemplate *msg);
 BOOL BellaPutPattern(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutPattern *msg);
 BOOL BellaPutImage(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutImage *msg);
+BOOL BellaPutAlphaImage(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutAlphaImage *msg);
+BOOL BellaPutAlphaTemplate(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutAlphaTemplate *msg);
 /* irisgfx_hiddclass.c */
 void IrisPlaceCursor(struct IrisGfx_staticdata *xsd);
 

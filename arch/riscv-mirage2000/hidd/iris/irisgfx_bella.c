@@ -5,9 +5,9 @@
 
     Bella fills and copies rectangles in main memory, 16 bytes at a time: with
     one colour, from another bitmap, through a mask (icons, text), with a small
-    pattern. Each function here looks at a piece of drawing and gives it to her,
+    pattern; she mixes see-through pictures and smooth text with what's there. Each function here looks at a piece of drawing and gives it to her,
     or answers FALSE: then the caller lets the base class draw it with the CPU.
-    That's the case for what she can't do (drawing modes that mix with what's
+    That's the case for what she can't do (drawing modes that invert what's
     there, other pixel formats), and for pieces so small that telling her would
     take longer than drawing them.
 
@@ -39,9 +39,13 @@
 #define BELLA_MIN_COPY      256
 #define BELLA_MIN_STENCIL   128
 #define BELLA_MIN_CUTOUT    16
+#define BELLA_MIN_MIX       320             /* see-through pictures (sw/boardtests/mixcheck) */
+#define BELLA_MIN_SMOOTH    200             /* smooth text */
+#define BELLA_MIN_REORDER   560             /* pictures with their bytes in another order */
 
 #define BELLA_LINE_BYTES    4096            /* what she copies while the beam draws a line (14.8 us); measured: 4500 */
 #define BELLA_MAX_ROW       8000            /* bytes */
+#define BELLA_MAX_MIX       1920            /* pixels in a row */
 
 static inline void bella_write(ULONG reg, ULONG value)
 {
@@ -57,6 +61,12 @@ static inline ULONG bella_read(ULONG reg)
 BOOL BellaPresent(void)
 {
     return bella_read(BELLA_ID) == BELLA_ID_VALUE;
+}
+
+/* The first one couldn't mix. */
+BOOL BellaMixes(void)
+{
+    return bella_read(BELLA_CAN) & 1;
 }
 
 /* A rectangle in main memory: rows of `bytes`, from the top */
@@ -237,6 +247,33 @@ static BOOL bitmap_area(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LO
     return x >= 0 && y >= 0 && w > 0 && h > 0 && w < 4096 && h < 4096 && area_ok(a);
 }
 
+/* Pixels of 32 bits in another order than a true-colour screen's (blue, green, red, nothing): which byte
+   becomes a pixel's byte 0, 1, 2, 3 (bits 1:0, 3:2, 5:4, 7:6)? 0: not such a format. */
+static ULONG byte_order(HIDDT_StdPixFmt fmt, BOOL *alpha)
+{
+    *alpha = fmt == vHidd_StdPixFmt_ARGB32 || fmt == vHidd_StdPixFmt_BGRA32 ||
+             fmt == vHidd_StdPixFmt_RGBA32 || fmt == vHidd_StdPixFmt_ABGR32;
+    switch (fmt)
+    {
+        case vHidd_StdPixFmt_BGRA32: case vHidd_StdPixFmt_BGR032: return 3 << 6 | 2 << 4 | 1 << 2 | 0;
+        case vHidd_StdPixFmt_ARGB32: case vHidd_StdPixFmt_0RGB32: return 0 << 6 | 1 << 4 | 2 << 2 | 3;
+        case vHidd_StdPixFmt_RGBA32: case vHidd_StdPixFmt_RGB032: return 3 << 6 | 0 << 4 | 1 << 2 | 2;
+        case vHidd_StdPixFmt_ABGR32: case vHidd_StdPixFmt_0BGR32: return 0 << 6 | 3 << 4 | 2 << 2 | 1;
+        default: return 0;
+    }
+}
+
+static inline HIDDT_StdPixFmt std_format(const struct BellaBitMap *bm)
+{
+    return ((HIDDT_PixelFormat *)bm->pixfmt)->stdpixfmt;
+}
+
+/* A true-colour screen, or a bitmap like one: she can mix colours there */
+static inline BOOL true_colour(const struct BellaBitMap *bm)
+{
+    return bm->bytesperpix == 4 && std_format(bm) == vHidd_StdPixFmt_BGR032;
+}
+
 /* ---------------------------------------------------------------- */
 /* The drawing                                                       */
 /* ---------------------------------------------------------------- */
@@ -311,6 +348,32 @@ static BOOL BellaCopy(const struct BellaBitMap *from, LONG sx, LONG sy, const st
     go_and_wait(go);
     Permit();
     mask_done(&m, freesize);
+    return TRUE;
+}
+
+/* Pixels of 32 bits in any order, to a true-colour bitmap; `mix`: with what's there, by each pixel's
+   alpha (`alpha`: the source has one) and the opacity of all. They don't overlap. */
+static BOOL BellaPicture(const UBYTE *pixels, LONG modulo, ULONG order, BOOL mix, BOOL alpha, ULONG opacity,
+                         const struct BellaBitMap *to, LONG x, LONG y, LONG w, LONG h)
+{
+    struct area src, dst;
+
+    src.at     = (ULONG)pixels;
+    src.stride = modulo;
+    src.bytes  = (ULONG)w * 4;
+    src.rows   = h;
+    if (w > BELLA_MAX_MIX || !bitmap_area(to, x, y, w, h, &dst) || !area_ok(&src))
+        return FALSE;
+
+    Forbid();
+    cache_ready(&dst, &src, NULL);
+    bella_write(BELLA_DST, dst.at);
+    bella_write(BELLA_STRIDES, (ULONG)src.stride << 16 | dst.stride);
+    bella_write(BELLA_SIZE, (ULONG)h << 16 | (ULONG)w);
+    bella_write(BELLA_SRC, src.at);
+    bella_write(BELLA_BLEND, BELLA_BLEND_ORDER(order) | (alpha ? BELLA_BLEND_ALPHA : 0) | opacity);
+    go_and_wait(BELLA_GO_SOURCE | BELLA_GO_REORDER | BELLA_GO_BYTES(2) | (mix ? BELLA_GO_MIX : 0));
+    Permit();
     return TRUE;
 }
 
@@ -430,6 +493,35 @@ static BOOL BellaTemplate(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, 
     return TRUE;
 }
 
+/* A colour through a mask of one byte a pixel, its alpha: smooth text, soft shadows. Mixed with what's
+   there, or with a second colour. */
+static BOOL BellaAlphaTemplate(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG h, const UBYTE *mask,
+                               ULONG modulo, BOOL invert, BOOL opaque, ULONG fg, ULONG bg)
+{
+    struct area dst, m;
+    ULONG freesize;
+
+    if (w > BELLA_MAX_MIX || !bitmap_area(bm, x, y, w, h, &dst) || !mask_ready(&m, mask, modulo, 0, w * 8, h, &freesize))
+        return FALSE;
+
+    Forbid();
+    cache_ready(&dst, NULL, &m);
+    bella_write(BELLA_DST, dst.at);
+    bella_write(BELLA_STRIDES, dst.stride);
+    bella_write(BELLA_SIZE, (ULONG)h << 16 | (ULONG)w);
+    bella_write(BELLA_COLOR, fg);
+    if (opaque)
+        bella_write(BELLA_BACK, bg);
+    bella_write(BELLA_MASK, m.at);
+    bella_write(BELLA_MASKING, m.stride);
+    bella_write(BELLA_BLEND, 255);
+    go_and_wait(BELLA_GO_ALPHAMASK | BELLA_GO_MIX | BELLA_GO_BYTES(2) |
+                (invert ? BELLA_GO_INVERT : 0) | (opaque ? BELLA_GO_OPAQUE : 0));
+    Permit();
+    mask_done(&m, freesize);
+    return TRUE;
+}
+
 /* A pattern of 1, 2, 4 or 8 rows of 16 pixels (each a big-endian word) */
 static BOOL BellaPattern(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG h, const UBYTE *pattern,
                          ULONG patx, ULONG paty, ULONG rows, BOOL invert, BOOL opaque, ULONG fg, ULONG bg)
@@ -508,7 +600,7 @@ BOOL BellaPutPattern(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutPatter
                         msg->patternheight, invert, opaque, GC_FG(msg->gc), GC_BG(msg->gc));
 }
 
-/* Pixels a program has in memory, in the bitmap's own format */
+/* Pixels a program has in memory, in the bitmap's own format or another one with 32 bits */
 BOOL BellaPutImage(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutImage *msg)
 {
     struct BellaBitMap bm, image;
@@ -516,11 +608,42 @@ BOOL BellaPutImage(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutImage *m
     if (msg->width * msg->height < BELLA_MIN_COPY || !BellaGetBitMap(cl, o, &bm))
         return FALSE;
     if (msg->pixFmt != vHidd_StdPixFmt_Native && !(msg->pixFmt == vHidd_StdPixFmt_Native32 && bm.bytesperpix == 4))
-        return FALSE;
+    {
+        BOOL alpha;
+        ULONG order = byte_order(msg->pixFmt, &alpha);
+
+        return order && XSD(cl)->bellamix && true_colour(&bm) && msg->width * msg->height >= BELLA_MIN_REORDER &&
+               BellaPicture(msg->pixels, msg->modulo, order, FALSE, FALSE, 255,
+                            &bm, msg->x, msg->y, msg->width, msg->height);
+    }
     image = bm;
     image.pixels = msg->pixels;
     image.bytesperrow = msg->modulo;
     return BellaCopy(&image, 0, 0, &bm, msg->x, msg->y, msg->width, msg->height, NULL, 0, 0);
+}
+
+/* A see-through picture: the bytes alpha, red, green, blue for each pixel */
+BOOL BellaPutAlphaImage(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutAlphaImage *msg)
+{
+    struct BellaBitMap bm;
+    BOOL alpha;
+
+    return XSD(cl)->bellamix && msg->width > 0 && msg->height > 0 && msg->width * msg->height >= BELLA_MIN_MIX &&
+           BellaGetBitMap(cl, o, &bm) && true_colour(&bm) &&
+           BellaPicture(msg->pixels, msg->modulo, byte_order(vHidd_StdPixFmt_ARGB32, &alpha), TRUE, TRUE, 255,
+                        &bm, msg->x, msg->y, msg->width, msg->height);
+}
+
+/* Smooth text. (A third drawing mode, as in two_colours(), inverts what's there.) */
+BOOL BellaPutAlphaTemplate(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutAlphaTemplate *msg)
+{
+    struct BellaBitMap bm;
+    BOOL invert, opaque;
+
+    return XSD(cl)->bellamix && msg->width > 0 && msg->height > 0 && msg->width * msg->height >= BELLA_MIN_SMOOTH &&
+           two_colours(msg->gc, &invert, &opaque) && BellaGetBitMap(cl, o, &bm) && true_colour(&bm) &&
+           BellaAlphaTemplate(&bm, msg->x, msg->y, msg->width, msg->height, msg->alpha, msg->modulo,
+                              msg->invertalpha, opaque, GC_FG(msg->gc), GC_BG(msg->gc));
 }
 
 /* ---------------------------------------------------------------- */
@@ -575,4 +698,22 @@ IPTR IrisGfx__Hidd_Gfx__CopyBoxMasked(OOP_Class *cl, OOP_Object *o, struct pHidd
             return TRUE;
     }
     return OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+}
+
+/* A see-through bitmap onto another one */
+VOID IrisGfx__Hidd_Gfx__CopyBoxAlpha(OOP_Class *cl, OOP_Object *o, struct pHidd_Gfx_CopyBoxAlpha *msg)
+{
+    struct BellaBitMap from, to;
+    struct area src;
+    ULONG order;
+    BOOL alpha;
+
+    if (XSD(cl)->bellamix && (LONG)msg->width * msg->height >= BELLA_MIN_MIX && msg->opacity &&
+        BellaGetBitMap(cl, msg->src, &from) && BellaGetBitMap(cl, msg->dest, &to) && from.pixels != to.pixels &&
+        from.bytesperpix == 4 && true_colour(&to) && (order = byte_order(std_format(&from), &alpha)) &&
+        bitmap_area(&from, msg->srcX, msg->srcY, msg->width, msg->height, &src) &&
+        BellaPicture((const UBYTE *)src.at, src.stride, order, TRUE, alpha, msg->opacity,
+                     &to, msg->destX, msg->destY, msg->width, msg->height))
+        return;
+    OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
 }

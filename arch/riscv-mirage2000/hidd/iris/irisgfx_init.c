@@ -112,8 +112,9 @@ static int IrisGfx_Init(LIBBASETYPEPTR LIBBASE)
     bug("[IrisGfx] screens are shown from %s\n", xsd->mainmem ? "main memory" : "a copy in chip RAM");
 
     xsd->bella = xsd->mainmem && BellaPresent();
+    xsd->bellamix = xsd->bella && BellaMixes();
     if (xsd->bella)
-        bug("[IrisGfx] Bella, the blitter, draws\n");
+        bug("[IrisGfx] Bella, the blitter, draws%s\n", xsd->bellamix ? " and mixes" : "");
 
     GfxBase = (struct GfxBase *)TaggedOpenLibrary(TAGGEDOPEN_GRAPHICS);
     if (!GfxBase)

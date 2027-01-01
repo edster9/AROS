@@ -356,9 +356,13 @@ BELLA_METHOD(IrisGfxBM, FillRect, pHidd_BitMap_DrawRect)
 BELLA_METHOD(IrisGfxBM, PutTemplate, pHidd_BitMap_PutTemplate)
 BELLA_METHOD(IrisGfxBM, PutPattern, pHidd_BitMap_PutPattern)
 BELLA_METHOD(IrisGfxBM, PutImage, pHidd_BitMap_PutImage)
+BELLA_METHOD(IrisGfxBM, PutAlphaImage, pHidd_BitMap_PutAlphaImage)
+BELLA_METHOD(IrisGfxBM, PutAlphaTemplate, pHidd_BitMap_PutAlphaTemplate)
 
 /* The same for bitmaps that aren't screens (a window drawn first and shown then) */
 BELLA_METHOD(IrisGfxMemBM, FillRect, pHidd_BitMap_DrawRect)
 BELLA_METHOD(IrisGfxMemBM, PutTemplate, pHidd_BitMap_PutTemplate)
 BELLA_METHOD(IrisGfxMemBM, PutPattern, pHidd_BitMap_PutPattern)
 BELLA_METHOD(IrisGfxMemBM, PutImage, pHidd_BitMap_PutImage)
+BELLA_METHOD(IrisGfxMemBM, PutAlphaImage, pHidd_BitMap_PutAlphaImage)
+BELLA_METHOD(IrisGfxMemBM, PutAlphaTemplate, pHidd_BitMap_PutAlphaTemplate)
