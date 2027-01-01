@@ -81,7 +81,7 @@ extern char __kernel_end[];
 const char m2kCmdLineTests[]   = "testsched testfpu testdisable testcache testpreempt";
 const char m2kCmdLineShell[]   = "econsole";
 const char m2kCmdLineDisplay[] = "";
-const char m2kCmdLineProfile[] = "profile";     /* core-prof.elf: kernel_profile.c */
+const char m2kCmdLineProfile[] = "profile serialshell"; /* core-prof.elf: kernel_profile.c, and a shell on the serial port */
 const char m2kCmdLineRemote[]  = "serialshell"; /* core-remote.elf: a second shell, on the serial port (rom/dos/boot.c) */
 extern const char m2kCmdLine[];
 
