@@ -15,8 +15,8 @@
     back to memory first; and nothing of what she writes may be in the cache,
     or the CPU would go on seeing the old pixels, and could write them back
     over hers. The first and last cache lines of a row also hold pixels next to
-    the rectangle, which another task may be drawing: so no other task runs until
-    she's done (Forbid()).
+    the rectangle, which another task may be drawing: "Side by side" below says
+    when the CPU may go on while she works.
 */
 
 #define DEBUG 0
@@ -186,40 +186,84 @@ static inline void mask_done(const struct area *m, ULONG freesize)
         FreeMem((APTR)(m->at & ~3UL), freesize);
 }
 
-/* The job's last word: she starts. Wait until she's done. */
-static void go_and_wait(ULONG go)
-{
-    ULONG st;
+/* ---------------------------------------------------------------- */
+/* Side by side                                                      */
+/* ---------------------------------------------------------------- */
 
+/* The CPU gives her a job and goes on. While she works, neither the pixels she reads nor those she
+   writes may get into the cache: the CPU would see old ones, or write them back over hers. So:
+     - everything the CPU does to a bitmap is between CPUDraws(), which waits for her, and CPUDrawn();
+       while anybody is between the two (a task can be interrupted there), and as long as a program
+       holds a bitmap's address, the one who gives her a job waits for it: nobody else runs (Forbid());
+     - so he does when she writes into a cache line that isn't all the bitmap's own (job_alone());
+     - what isn't a bitmap of ours (a program's picture, a mask) may be freed or written as soon as
+       we return: wait, too;
+     - a bitmap is freed when she's done.
+   `jobs` and `jobsdone` only change under Forbid(). */
+
+static void jobs_done(struct IrisGfx_staticdata *xsd)
+{
+    if (xsd->jobs != xsd->jobsdone)
+    {
+        ULONG st;
+
+        do
+            st = bella_read(BELLA_STATUS);
+        while ((st & BELLA_BUSY) || BELLA_FREE(st) != BELLA_PLACES);
+        xsd->jobsdone = xsd->jobs;
+    }
+}
+
+void CPUDraws(struct IrisGfx_staticdata *xsd)
+{
+    Forbid();
+    jobs_done(xsd);
+    xsd->cpudraws++;
+    Permit();
+}
+
+void CPUDrawn(struct IrisGfx_staticdata *xsd)
+{
+    Forbid();
+    xsd->cpudraws--;
+    Permit();
+}
+
+/* Before a job's first word: a free place in her queue (Forbid() is on) */
+static void job_place(struct IrisGfx_staticdata *xsd)
+{
+    if (xsd->jobs - xsd->jobsdone >= BELLA_PLACES)
+        while (BELLA_FREE(bella_read(BELLA_STATUS)) == 0) {}
+}
+
+/* Are all the cache lines she writes the bitmap's own? At its memory's ends there are others' data. */
+static BOOL job_alone(const struct BellaBitMap *bm, const struct area *dst)
+{
+    ULONG from = (ULONG)bm->pixels, to = from + bm->size;
+    ULONG end = dst->at + (ULONG)dst->stride * (dst->rows - 1) + dst->bytes;
+
+    return bm->size && (dst->at & ~(ULONG)(DCACHE_LINE - 1)) >= from &&
+           ((end + DCACHE_LINE - 1) & ~(ULONG)(DCACHE_LINE - 1)) <= to;
+}
+
+/* The job's last word: she starts. `alone`: nobody has to wait for her. (Forbid() is on.) */
+static void job_go(struct IrisGfx_staticdata *xsd, ULONG go, BOOL alone)
+{
     bella_write(BELLA_GO, go);
-    do
-        st = bella_read(BELLA_STATUS);
-    while ((st & BELLA_BUSY) || BELLA_FREE(st) != BELLA_PLACES);
+    xsd->jobs++;
+    if (!alone || xsd->cpudraws)
+        jobs_done(xsd);
 }
 
 /* ---------------------------------------------------------------- */
 /* Whose pixels?                                                     */
 /* ---------------------------------------------------------------- */
 
-/* Any chunky bitmap in main memory, a screen or not */
-static BOOL BellaGetBitMap(OOP_Class *cl, OOP_Object *o, struct BellaBitMap *bm)
+/* A chunky bitmap of another class */
+static BOOL BellaAskBitMap(OOP_Class *cl, OOP_Object *o, struct BellaBitMap *bm)
 {
-    struct IrisGfx_staticdata *xsd = XSD(cl);
     OOP_Object *pf = NULL;
     IPTR buffer = 0, bpr = 0, bpp = 0;
-
-    if (!xsd->bella || !o)
-        return FALSE;
-    if (OOP_OCLASS(o) == xsd->bmclass)
-    {
-        struct IrisGfxBitMapData *data = OOP_INST_DATA(xsd->bmclass, o);
-
-        bm->pixels      = data->fast;
-        bm->bytesperrow = data->bytesperrow;
-        bm->bytesperpix = data->bytesperpix;
-        bm->pixfmt      = data->pixfmt;
-        return TRUE;
-    }
 
     OOP_GetAttr(o, aHidd_ChunkyBM_Buffer, &buffer);
     if (!buffer)
@@ -234,8 +278,41 @@ static BOOL BellaGetBitMap(OOP_Class *cl, OOP_Object *o, struct BellaBitMap *bm)
     bm->pixels      = (UBYTE *)buffer;
     bm->bytesperrow = bpr;
     bm->bytesperpix = bpp;
+    bm->size        = 0;
     bm->pixfmt      = pf;
     return TRUE;
+}
+
+/* Any chunky bitmap in main memory, a screen or not */
+static BOOL BellaGetBitMap(OOP_Class *cl, OOP_Object *o, struct BellaBitMap *bm)
+{
+    struct IrisGfx_staticdata *xsd = XSD(cl);
+
+    if (!xsd->bella || !o)
+        return FALSE;
+    if (OOP_OCLASS(o) == xsd->bmclass)
+    {
+        struct IrisGfxBitMapData *data = OOP_INST_DATA(xsd->bmclass, o);
+
+        bm->pixels      = data->pixels;
+        bm->bytesperrow = data->bytesperrow;
+        bm->bytesperpix = data->bytesperpix;
+        bm->size        = data->bytesperrow * data->height;
+        bm->pixfmt      = data->pixfmt;
+        return TRUE;
+    }
+    if (OOP_OCLASS(o) == xsd->membmclass)
+    {
+        struct IrisGfxMemBMData *data = OOP_INST_DATA(xsd->membmclass, o);
+
+        bm->pixels      = data->pixels;
+        bm->bytesperrow = data->bytesperrow;
+        bm->bytesperpix = data->bytesperpix;
+        bm->size        = data->foreign ? 0 : data->size;
+        bm->pixfmt      = data->pixfmt;
+        return data->pixels != NULL;
+    }
+    return BellaAskBitMap(cl, o, bm);
 }
 
 static BOOL bitmap_area(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG h, struct area *a)
@@ -278,7 +355,7 @@ static inline BOOL true_colour(const struct BellaBitMap *bm)
 /* The drawing                                                       */
 /* ---------------------------------------------------------------- */
 
-static BOOL BellaFill(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG h, ULONG pixel)
+static BOOL BellaFill(struct IrisGfx_staticdata *xsd, const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG h, ULONG pixel)
 {
     struct area dst;
 
@@ -287,18 +364,19 @@ static BOOL BellaFill(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG
 
     Forbid();
     cache_ready(&dst, NULL, NULL);
+    job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, dst.stride);
     bella_write(BELLA_SIZE, (ULONG)h << 16 | (ULONG)w);
     bella_write(BELLA_COLOR, spread(pixel, bm->bytesperpix));
-    go_and_wait(BELLA_GO_BYTES(log2_bytes(bm->bytesperpix)));
+    job_go(xsd, BELLA_GO_BYTES(log2_bytes(bm->bytesperpix)), job_alone(bm, &dst));
     Permit();
     return TRUE;
 }
 
 /* From one bitmap to another, or within one (overlapping, too); with a mask: only
    where it has a 1. Both have the same pixel format. */
-static BOOL BellaCopy(const struct BellaBitMap *from, LONG sx, LONG sy, const struct BellaBitMap *to, LONG x, LONG y,
+static BOOL BellaCopy(struct IrisGfx_staticdata *xsd, const struct BellaBitMap *from, LONG sx, LONG sy, const struct BellaBitMap *to, LONG x, LONG y,
                       LONG w, LONG h, const UBYTE *mask, ULONG maskbpr, ULONG maskx)
 {
     struct area src, dst, m;
@@ -336,6 +414,7 @@ static BOOL BellaCopy(const struct BellaBitMap *from, LONG sx, LONG sy, const st
 
     Forbid();
     cache_ready(&dst, &src, mask ? &m : NULL);
+    job_place(xsd);
     bella_write(BELLA_DST, dst_at);
     bella_write(BELLA_STRIDES, (ULONG)src_by << 16 | ((ULONG)dst_by & 0xFFFF));
     bella_write(BELLA_SIZE, (ULONG)h << 16 | (ULONG)w);
@@ -345,15 +424,16 @@ static BOOL BellaCopy(const struct BellaBitMap *from, LONG sx, LONG sy, const st
         bella_write(BELLA_MASK, mask_at);
         bella_write(BELLA_MASKING, (maskx & 7) << 16 | ((ULONG)mask_by & 0xFFFF));
     }
-    go_and_wait(go);
+    job_go(xsd, go, from->size && !mask && job_alone(to, &dst));
     Permit();
     mask_done(&m, freesize);
     return TRUE;
 }
 
 /* Pixels of 32 bits in any order, to a true-colour bitmap; `mix`: with what's there, by each pixel's
-   alpha (`alpha`: the source has one) and the opacity of all. They don't overlap. */
-static BOOL BellaPicture(const UBYTE *pixels, LONG modulo, ULONG order, BOOL mix, BOOL alpha, ULONG opacity,
+   alpha (`alpha`: the source has one) and the opacity of all. They don't overlap. `keeps`: the
+   source is a bitmap of ours, and stays as it is until she's done. */
+static BOOL BellaPicture(struct IrisGfx_staticdata *xsd, const UBYTE *pixels, LONG modulo, BOOL keeps, ULONG order, BOOL mix, BOOL alpha, ULONG opacity,
                          const struct BellaBitMap *to, LONG x, LONG y, LONG w, LONG h)
 {
     struct area src, dst;
@@ -367,29 +447,31 @@ static BOOL BellaPicture(const UBYTE *pixels, LONG modulo, ULONG order, BOOL mix
 
     Forbid();
     cache_ready(&dst, &src, NULL);
+    job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, (ULONG)src.stride << 16 | dst.stride);
     bella_write(BELLA_SIZE, (ULONG)h << 16 | (ULONG)w);
     bella_write(BELLA_SRC, src.at);
     bella_write(BELLA_BLEND, BELLA_BLEND_ORDER(order) | (alpha ? BELLA_BLEND_ALPHA : 0) | opacity);
-    go_and_wait(BELLA_GO_SOURCE | BELLA_GO_REORDER | BELLA_GO_BYTES(2) | (mix ? BELLA_GO_MIX : 0));
+    job_go(xsd, BELLA_GO_SOURCE | BELLA_GO_REORDER | BELLA_GO_BYTES(2) | (mix ? BELLA_GO_MIX : 0), keeps && job_alone(to, &dst));
     Permit();
     return TRUE;
 }
 
 /* Some rows, however small (the caller has checked them; they don't overlap) */
-static void copy_rows(const struct BellaBitMap *from, LONG sx, LONG sy, const struct BellaBitMap *to, LONG x, LONG y, LONG w, LONG h)
+static void copy_rows(struct IrisGfx_staticdata *xsd, const struct BellaBitMap *from, LONG sx, LONG sy, const struct BellaBitMap *to, LONG x, LONG y, LONG w, LONG h)
 {
     struct area src, dst;
 
     if (!bitmap_area(from, sx, sy, w, h, &src) || !bitmap_area(to, x, y, w, h, &dst))
         return;                                     /* (can't be: they are parts of what was checked) */
     cache_ready(&dst, &src, NULL);
+    job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, (ULONG)src.stride << 16 | dst.stride);
     bella_write(BELLA_SIZE, (ULONG)h << 16 | (ULONG)w);
     bella_write(BELLA_SRC, src.at);
-    go_and_wait(BELLA_GO_SOURCE | BELLA_GO_BYTES(log2_bytes(to->bytesperpix)));
+    job_go(xsd, BELLA_GO_SOURCE | BELLA_GO_BYTES(log2_bytes(to->bytesperpix)), FALSE);
 }
 
 /* A part of the screen on show is about to be copied over itself, and the beam is in its last
@@ -398,10 +480,14 @@ static void copy_rows(const struct BellaBitMap *from, LONG sx, LONG sy, const st
    From the top it may start behind the beam, if it takes longer than the beam does for the rest. */
 #define BEAM_PATIENCE       128             /* lines of the picture: 1.9 ms */
 
-static void beam_leaves(const struct BellaBitMap *bm, struct IrisGfxBitMapData *shown, LONG sy, LONG y, LONG w, LONG h)
+static void beam_leaves(struct IrisGfx_staticdata *xsd, const struct BellaBitMap *bm, struct IrisGfxBitMapData *shown, LONG sy, LONG y, LONG w, LONG h)
 {
     ULONG scale = shown->scaley, origin = iris_read(IRIS_POS) >> 16 & 0x7FF, first, last, rest = 0, beam;
 
+    /* This job is to start at once: not behind others */
+    Forbid();
+    jobs_done(xsd);
+    Permit();
     first = origin + (y < sy ? y : sy) * scale;
     last  = origin + ((y > sy ? y : sy) + h) * scale;
     if (last > IRIS_HEIGHT)
@@ -421,7 +507,7 @@ static void beam_leaves(const struct BellaBitMap *bm, struct IrisGfxBitMapData *
    top and stays ahead of the beam (it's more than twice as fast), by way of two buffers: each
    holds the rows that the one before is about to be written over.
    FALSE: no need, or no use (the beam is on it already). */
-static BOOL BellaMoveDown(const struct BellaBitMap *bm, struct IrisGfxBitMapData *shown,
+static BOOL BellaMoveDown(struct IrisGfx_staticdata *xsd, const struct BellaBitMap *bm, struct IrisGfxBitMapData *shown,
                           LONG sx, LONG sy, LONG x, LONG y, LONG w, LONG h)
 {
     ULONG rowbytes = (w * bm->bytesperpix + 63) & ~31UL, size, scale = shown->scaley, beam, first, last, away, takes;
@@ -451,15 +537,15 @@ static BOOL BellaMoveDown(const struct BellaBitMap *bm, struct IrisGfxBitMapData
 
     Forbid();
     n = rows < h ? rows : h;
-    copy_rows(bm, sx, sy, &keep[0], 0, 0, w, n);
+    copy_rows(xsd, bm, sx, sy, &keep[0], 0, 0, w, n);
     for (row = 0; row < h; row += rows, k ^= 1, n = next)
     {
         next = h - row - rows;
         if (next > rows)
             next = rows;
         if (next > 0)
-            copy_rows(bm, sx, sy + row + rows, &keep[k ^ 1], 0, 0, w, next);
-        copy_rows(&keep[k], 0, 0, bm, x, y + row, w, n);
+            copy_rows(xsd, bm, sx, sy + row + rows, &keep[k ^ 1], 0, 0, w, next);
+        copy_rows(xsd, &keep[k], 0, 0, bm, x, y + row, w, n);
     }
     Permit();
     FreeMem(mem, size);
@@ -467,7 +553,7 @@ static BOOL BellaMoveDown(const struct BellaBitMap *bm, struct IrisGfxBitMapData
 }
 
 /* One or two colours through a mask in memory: text, icons of one colour */
-static BOOL BellaTemplate(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG h, const UBYTE *mask,
+static BOOL BellaTemplate(struct IrisGfx_staticdata *xsd, const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG h, const UBYTE *mask,
                           ULONG maskbpr, ULONG maskx, BOOL invert, BOOL opaque, ULONG fg, ULONG bg)
 {
     struct area dst, m;
@@ -478,6 +564,7 @@ static BOOL BellaTemplate(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, 
 
     Forbid();
     cache_ready(&dst, NULL, &m);
+    job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, dst.stride);
     bella_write(BELLA_SIZE, (ULONG)h << 16 | (ULONG)w);
@@ -486,8 +573,8 @@ static BOOL BellaTemplate(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, 
         bella_write(BELLA_BACK, spread(bg, bm->bytesperpix));
     bella_write(BELLA_MASK, m.at);
     bella_write(BELLA_MASKING, (maskx & 7) << 16 | m.stride);
-    go_and_wait(BELLA_GO_MASK | BELLA_GO_BYTES(log2_bytes(bm->bytesperpix)) |
-                (invert ? BELLA_GO_INVERT : 0) | (opaque ? BELLA_GO_OPAQUE : 0));
+    job_go(xsd, BELLA_GO_MASK | BELLA_GO_BYTES(log2_bytes(bm->bytesperpix)) |
+                (invert ? BELLA_GO_INVERT : 0) | (opaque ? BELLA_GO_OPAQUE : 0), FALSE);
     Permit();
     mask_done(&m, freesize);
     return TRUE;
@@ -495,7 +582,7 @@ static BOOL BellaTemplate(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, 
 
 /* A colour through a mask of one byte a pixel, its alpha: smooth text, soft shadows. Mixed with what's
    there, or with a second colour. */
-static BOOL BellaAlphaTemplate(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG h, const UBYTE *mask,
+static BOOL BellaAlphaTemplate(struct IrisGfx_staticdata *xsd, const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG h, const UBYTE *mask,
                                ULONG modulo, BOOL invert, BOOL opaque, ULONG fg, ULONG bg)
 {
     struct area dst, m;
@@ -506,6 +593,7 @@ static BOOL BellaAlphaTemplate(const struct BellaBitMap *bm, LONG x, LONG y, LON
 
     Forbid();
     cache_ready(&dst, NULL, &m);
+    job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, dst.stride);
     bella_write(BELLA_SIZE, (ULONG)h << 16 | (ULONG)w);
@@ -515,15 +603,15 @@ static BOOL BellaAlphaTemplate(const struct BellaBitMap *bm, LONG x, LONG y, LON
     bella_write(BELLA_MASK, m.at);
     bella_write(BELLA_MASKING, m.stride);
     bella_write(BELLA_BLEND, 255);
-    go_and_wait(BELLA_GO_ALPHAMASK | BELLA_GO_MIX | BELLA_GO_BYTES(2) |
-                (invert ? BELLA_GO_INVERT : 0) | (opaque ? BELLA_GO_OPAQUE : 0));
+    job_go(xsd, BELLA_GO_ALPHAMASK | BELLA_GO_MIX | BELLA_GO_BYTES(2) |
+                (invert ? BELLA_GO_INVERT : 0) | (opaque ? BELLA_GO_OPAQUE : 0), FALSE);
     Permit();
     mask_done(&m, freesize);
     return TRUE;
 }
 
 /* A pattern of 1, 2, 4 or 8 rows of 16 pixels (each a big-endian word) */
-static BOOL BellaPattern(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG h, const UBYTE *pattern,
+static BOOL BellaPattern(struct IrisGfx_staticdata *xsd, const struct BellaBitMap *bm, LONG x, LONG y, LONG w, LONG h, const UBYTE *pattern,
                          ULONG patx, ULONG paty, ULONG rows, BOOL invert, BOOL opaque, ULONG fg, ULONG bg)
 {
     struct area dst;
@@ -541,6 +629,7 @@ static BOOL BellaPattern(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, L
 
     Forbid();
     cache_ready(&dst, NULL, NULL);
+    job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, dst.stride);
     bella_write(BELLA_SIZE, (ULONG)h << 16 | (ULONG)w);
@@ -550,8 +639,8 @@ static BOOL BellaPattern(const struct BellaBitMap *bm, LONG x, LONG y, LONG w, L
     bella_write(BELLA_MASKING, log2rows << 24 | (paty & (rows - 1)) << 20 | (patx & 15) << 16);
     for (i = 0; i < 4; i++)
         bella_write(BELLA_PATTERN(i), row[2 * i + 1] << 16 | row[2 * i]);
-    go_and_wait(BELLA_GO_PATTERN | BELLA_GO_BYTES(log2_bytes(bm->bytesperpix)) |
-                (invert ? BELLA_GO_INVERT : 0) | (opaque ? BELLA_GO_OPAQUE : 0));
+    job_go(xsd, BELLA_GO_PATTERN | BELLA_GO_BYTES(log2_bytes(bm->bytesperpix)) |
+                (invert ? BELLA_GO_INVERT : 0) | (opaque ? BELLA_GO_OPAQUE : 0), job_alone(bm, &dst));
     Permit();
     return TRUE;
 }
@@ -566,7 +655,7 @@ BOOL BellaFillRect(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_DrawRect *m
     LONG w = msg->maxX - msg->minX + 1, h = msg->maxY - msg->minY + 1;
 
     return GC_DRMD(msg->gc) == vHidd_GC_DrawMode_Copy && w > 0 && h > 0 && w * h >= BELLA_MIN_FILL &&
-           BellaGetBitMap(cl, o, &bm) && BellaFill(&bm, msg->minX, msg->minY, w, h, GC_FG(msg->gc));
+           BellaGetBitMap(cl, o, &bm) && BellaFill(XSD(cl), &bm, msg->minX, msg->minY, w, h, GC_FG(msg->gc));
 }
 
 /* What a mask or a pattern draws: as in the base class's PutMemTemplate and PutMemPattern.
@@ -584,7 +673,7 @@ BOOL BellaPutTemplate(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutTempl
 
     return msg->width > 0 && msg->height > 0 && msg->width * msg->height >= BELLA_MIN_STENCIL && msg->srcx >= 0 &&
            two_colours(msg->gc, &invert, &opaque) && BellaGetBitMap(cl, o, &bm) &&
-           BellaTemplate(&bm, msg->x, msg->y, msg->width, msg->height, msg->masktemplate, msg->modulo, msg->srcx,
+           BellaTemplate(XSD(cl), &bm, msg->x, msg->y, msg->width, msg->height, msg->masktemplate, msg->modulo, msg->srcx,
                          invert, opaque, GC_FG(msg->gc), GC_BG(msg->gc));
 }
 
@@ -596,7 +685,7 @@ BOOL BellaPutPattern(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutPatter
     return !msg->mask && msg->patterndepth <= 1 && msg->width > 0 && msg->height > 0 &&
            msg->width * msg->height >= BELLA_MIN_STENCIL && msg->patternsrcx >= 0 && msg->patternsrcy >= 0 &&
            two_colours(msg->gc, &invert, &opaque) && BellaGetBitMap(cl, o, &bm) &&
-           BellaPattern(&bm, msg->x, msg->y, msg->width, msg->height, msg->pattern, msg->patternsrcx, msg->patternsrcy,
+           BellaPattern(XSD(cl), &bm, msg->x, msg->y, msg->width, msg->height, msg->pattern, msg->patternsrcx, msg->patternsrcy,
                         msg->patternheight, invert, opaque, GC_FG(msg->gc), GC_BG(msg->gc));
 }
 
@@ -613,13 +702,14 @@ BOOL BellaPutImage(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutImage *m
         ULONG order = byte_order(msg->pixFmt, &alpha);
 
         return order && XSD(cl)->bellamix && true_colour(&bm) && msg->width * msg->height >= BELLA_MIN_REORDER &&
-               BellaPicture(msg->pixels, msg->modulo, order, FALSE, FALSE, 255,
+               BellaPicture(XSD(cl), msg->pixels, msg->modulo, FALSE, order, FALSE, FALSE, 255,
                             &bm, msg->x, msg->y, msg->width, msg->height);
     }
     image = bm;
     image.pixels = msg->pixels;
     image.bytesperrow = msg->modulo;
-    return BellaCopy(&image, 0, 0, &bm, msg->x, msg->y, msg->width, msg->height, NULL, 0, 0);
+    image.size = 0;                                 /* (the program's: it may be gone when we return) */
+    return BellaCopy(XSD(cl), &image, 0, 0, &bm, msg->x, msg->y, msg->width, msg->height, NULL, 0, 0);
 }
 
 /* A see-through picture: the bytes alpha, red, green, blue for each pixel */
@@ -630,7 +720,7 @@ BOOL BellaPutAlphaImage(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutAlp
 
     return XSD(cl)->bellamix && msg->width > 0 && msg->height > 0 && msg->width * msg->height >= BELLA_MIN_MIX &&
            BellaGetBitMap(cl, o, &bm) && true_colour(&bm) &&
-           BellaPicture(msg->pixels, msg->modulo, byte_order(vHidd_StdPixFmt_ARGB32, &alpha), TRUE, TRUE, 255,
+           BellaPicture(XSD(cl), msg->pixels, msg->modulo, FALSE, byte_order(vHidd_StdPixFmt_ARGB32, &alpha), TRUE, TRUE, 255,
                         &bm, msg->x, msg->y, msg->width, msg->height);
 }
 
@@ -642,7 +732,7 @@ BOOL BellaPutAlphaTemplate(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_Put
 
     return XSD(cl)->bellamix && msg->width > 0 && msg->height > 0 && msg->width * msg->height >= BELLA_MIN_SMOOTH &&
            two_colours(msg->gc, &invert, &opaque) && BellaGetBitMap(cl, o, &bm) && true_colour(&bm) &&
-           BellaAlphaTemplate(&bm, msg->x, msg->y, msg->width, msg->height, msg->alpha, msg->modulo,
+           BellaAlphaTemplate(XSD(cl), &bm, msg->x, msg->y, msg->width, msg->height, msg->alpha, msg->modulo,
                               msg->invertalpha, opaque, GC_FG(msg->gc), GC_BG(msg->gc));
 }
 
@@ -665,21 +755,24 @@ VOID IrisGfx__Hidd_Gfx__CopyBox(OOP_Class *cl, OOP_Object *o, struct pHidd_Gfx_C
         {
             struct IrisGfxBitMapData *shown = OOP_INST_DATA(XSD(cl)->bmclass, msg->dest);
 
-            beam_leaves(&to, shown, msg->srcY, msg->destY, msg->width, msg->height);
+            beam_leaves(XSD(cl), &to, shown, msg->srcY, msg->destY, msg->width, msg->height);
             if (msg->destY > msg->srcY &&
-                BellaMoveDown(&to, shown, msg->srcX, msg->srcY, msg->destX, msg->destY, msg->width, msg->height))
+                BellaMoveDown(XSD(cl), &to, shown, msg->srcX, msg->srcY, msg->destX, msg->destY, msg->width, msg->height))
                 return;
         }
-        if (BellaCopy(&from, msg->srcX, msg->srcY, &to, msg->destX, msg->destY, msg->width, msg->height, NULL, 0, 0))
+        if (BellaCopy(XSD(cl), &from, msg->srcX, msg->srcY, &to, msg->destX, msg->destY, msg->width, msg->height, NULL, 0, 0))
             return;
     }
+    CPUDraws(XSD(cl));
     OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+    CPUDrawn(XSD(cl));
 }
 
 IPTR IrisGfx__Hidd_Gfx__CopyBoxMasked(OOP_Class *cl, OOP_Object *o, struct pHidd_Gfx_CopyBoxMasked *msg)
 {
     struct BellaBitMap from, to;
     HIDDT_DrawMode mode = GC_DRMD(msg->gc);
+    IPTR done;
 
     if ((mode == vHidd_GC_DrawMode_Copy || mode == vHidd_GC_DrawMode_Or) && msg->mask &&
         (LONG)msg->width * msg->height >= BELLA_MIN_CUTOUT &&
@@ -693,11 +786,14 @@ IPTR IrisGfx__Hidd_Gfx__CopyBoxMasked(OOP_Class *cl, OOP_Object *o, struct pHidd
         if (align)
             width = (width + align - 1) & ~(align - 1);
         width >>= 3;
-        if (BellaCopy(&from, msg->srcX, msg->srcY, &to, msg->destX, msg->destY, msg->width, msg->height,
+        if (BellaCopy(XSD(cl), &from, msg->srcX, msg->srcY, &to, msg->destX, msg->destY, msg->width, msg->height,
                       (const UBYTE *)msg->mask + msg->srcY * width, width, msg->srcX))
             return TRUE;
     }
-    return OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+    CPUDraws(XSD(cl));
+    done = OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+    CPUDrawn(XSD(cl));
+    return done;
 }
 
 /* A see-through bitmap onto another one */
@@ -712,8 +808,10 @@ VOID IrisGfx__Hidd_Gfx__CopyBoxAlpha(OOP_Class *cl, OOP_Object *o, struct pHidd_
         BellaGetBitMap(cl, msg->src, &from) && BellaGetBitMap(cl, msg->dest, &to) && from.pixels != to.pixels &&
         from.bytesperpix == 4 && true_colour(&to) && (order = byte_order(std_format(&from), &alpha)) &&
         bitmap_area(&from, msg->srcX, msg->srcY, msg->width, msg->height, &src) &&
-        BellaPicture((const UBYTE *)src.at, src.stride, order, TRUE, alpha, msg->opacity,
+        BellaPicture(XSD(cl), (const UBYTE *)src.at, src.stride, from.size != 0, order, TRUE, alpha, msg->opacity,
                      &to, msg->destX, msg->destY, msg->width, msg->height))
         return;
+    CPUDraws(XSD(cl));
     OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+    CPUDrawn(XSD(cl));
 }

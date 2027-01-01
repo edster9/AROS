@@ -72,7 +72,7 @@ void IrisUpdateRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG
         else
             for (; h > 0; h--, first += data->bytesperrow)
             {
-                ULONG a = (ULONG)(data->fast + first), end = a + words * 4;
+                ULONG a = (ULONG)(data->pixels + first), end = a + words * 4;
 
                 for (a &= ~(ULONG)(DCACHE_LINE - 1); a < end; a += DCACHE_LINE)
                     dcache_clean_line(a);
@@ -84,7 +84,7 @@ void IrisUpdateRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG
 
     for (; h > 0; h--, first += data->bytesperrow)
     {
-        const ULONG    *s = (const ULONG *)(data->fast + first);
+        const ULONG    *s = (const ULONG *)(data->pixels + first);
         volatile ULONG *d = (volatile ULONG *)(data->chip + first);
 
         for (n = words; n >= 8; n -= 8, s += 8, d += 8)
@@ -118,7 +118,7 @@ void IrisShowBitMap(struct IrisGfx_staticdata *xsd, struct IrisGfxBitMapData *da
     if (w < 0) w = 0;
     if (h < 0) h = 0;
 
-    first = data->chip ? (ULONG)(data->chip - (UBYTE *)IRIS_CHIPRAM_BASE) : (ULONG)data->fast | IRIS_BASE_MAIN;
+    first = data->chip ? (ULONG)(data->chip - (UBYTE *)IRIS_CHIPRAM_BASE) : (ULONG)data->pixels | IRIS_BASE_MAIN;
     first += srcy * data->bytesperrow + srcx * data->bytesperpix;
 
     D(bug("[IrisGfx] show %ldx%ld from +0x%lx (stride %lu) at %ld,%ld, x%u/x%u\n",
@@ -218,10 +218,10 @@ OOP_Object *IrisGfxBM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New 
 
         /* AROS draws in the base class's buffer; Iris shows it, or a copy of it in chip RAM. */
         OOP_GetAttr(o, aHidd_ChunkyBM_Buffer, &fast);
-        data->fast = (UBYTE *)fast;
-        if (!data->fast || (fast & 3))
+        data->pixels = (UBYTE *)fast;
+        if (!data->pixels || (fast & 3))
         {
-            bug("[IrisGfx] the bitmap's buffer in fast RAM is missing or not aligned (%p)\n", data->fast);
+            bug("[IrisGfx] the bitmap's buffer in fast RAM is missing or not aligned (%p)\n", data->pixels);
             goto fail;
         }
         if (!XSD(cl)->mainmem)
@@ -265,8 +265,10 @@ VOID IrisGfxBM__Root__Dispose(OOP_Class *cl, OOP_Object *o, OOP_Msg msg)
         IrisBlank();
     }
 
-    /* The base class frees its own buffer; the object (and data) are gone after this */
+    /* The base class frees its own buffer (Bella has finished); the object (and data) are gone after this */
+    CPUDraws(xsd);
     OOP_DoSuperMethod(cl, o, msg);
+    CPUDrawn(xsd);
 
     if (chip)
         ChipFree(xsd, chip, chipsize);
@@ -277,6 +279,11 @@ VOID IrisGfxBM__Root__Get(OOP_Class *cl, OOP_Object *o, struct pRoot_Get *msg)
     struct IrisGfxBitMapData *data = OOP_INST_DATA(cl, o);
     ULONG idx;
 
+    if (msg->attrID == aHidd_ChunkyBM_Buffer)   /* who asks for it reads or writes the pixels */
+    {
+        CPUDraws(XSD(cl));
+        CPUDrawn(XSD(cl));
+    }
     if (IS_BM_ATTR(msg->attrID, idx))
     {
         switch (idx)
@@ -346,23 +353,168 @@ BOOL IrisGfxBM__Hidd_BitMap__SetColors(OOP_Class *cl, OOP_Object *o, struct pHid
 /* ---------------------------------------------------------------- */
 
 #define BELLA_METHOD(class, method, msgtype)                                                    \
-VOID class ## __Hidd_BitMap__ ## method(OOP_Class *cl, OOP_Object *o, struct msgtype *msg)     \
+VOID class ## __Hidd_BitMap__ ## method(OOP_Class *cl, OOP_Object *o, struct msgtype *msg)      \
 {                                                                                               \
     if (!Bella ## method(cl, o, msg))                                                           \
+    {                                                                                           \
+        CPUDraws(XSD(cl));                                                                      \
         OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);                                                 \
+        CPUDrawn(XSD(cl));                                                                      \
+    }                                                                                           \
 }
 
-BELLA_METHOD(IrisGfxBM, FillRect, pHidd_BitMap_DrawRect)
-BELLA_METHOD(IrisGfxBM, PutTemplate, pHidd_BitMap_PutTemplate)
-BELLA_METHOD(IrisGfxBM, PutPattern, pHidd_BitMap_PutPattern)
-BELLA_METHOD(IrisGfxBM, PutImage, pHidd_BitMap_PutImage)
-BELLA_METHOD(IrisGfxBM, PutAlphaImage, pHidd_BitMap_PutAlphaImage)
-BELLA_METHOD(IrisGfxBM, PutAlphaTemplate, pHidd_BitMap_PutAlphaTemplate)
+/* Always the CPU */
+#define CPU_METHOD(class, method, msgtype)                                                      \
+VOID class ## __Hidd_BitMap__ ## method(OOP_Class *cl, OOP_Object *o, struct msgtype *msg)      \
+{                                                                                               \
+    CPUDraws(XSD(cl));                                                                          \
+    OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);                                                     \
+    CPUDrawn(XSD(cl));                                                                          \
+}
 
-/* The same for bitmaps that aren't screens (a window drawn first and shown then) */
-BELLA_METHOD(IrisGfxMemBM, FillRect, pHidd_BitMap_DrawRect)
-BELLA_METHOD(IrisGfxMemBM, PutTemplate, pHidd_BitMap_PutTemplate)
-BELLA_METHOD(IrisGfxMemBM, PutPattern, pHidd_BitMap_PutPattern)
-BELLA_METHOD(IrisGfxMemBM, PutImage, pHidd_BitMap_PutImage)
-BELLA_METHOD(IrisGfxMemBM, PutAlphaImage, pHidd_BitMap_PutAlphaImage)
-BELLA_METHOD(IrisGfxMemBM, PutAlphaTemplate, pHidd_BitMap_PutAlphaTemplate)
+/* One pixel. (AROS draws lines and circles with them: no time for CPUDraws().) With the interrupts
+   off nobody comes between the look whether Bella is busy and the pixel. */
+static inline BOOL CPUPutPixel(struct IrisGfx_staticdata *xsd, UBYTE *pixels, ULONG bytesperrow, ULONG bytesperpix,
+                               LONG x, LONG y, HIDDT_Pixel pixel)
+{
+    UBYTE *at = pixels + y * bytesperrow + x * bytesperpix;
+    ULONG status;
+    BOOL free;
+
+    if (!pixels || (bytesperpix != 4 && bytesperpix != 2 && bytesperpix != 1))
+        return FALSE;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(status) : : "memory");
+    if ((free = xsd->jobs == xsd->jobsdone))
+    {
+        if (bytesperpix == 4)
+            *(ULONG *)at = pixel;
+        else if (bytesperpix == 2)
+            *(UWORD *)at = pixel;
+        else
+            *at = pixel;
+    }
+    __asm__ volatile("csrs mstatus, %0" : : "r"(status & 8) : "memory");
+    return free;
+}
+
+#define DATA_IrisGfxBM      struct IrisGfxBitMapData
+#define DATA_IrisGfxMemBM   struct IrisGfxMemBMData
+
+/* For screens, and for bitmaps that aren't (a window drawn first and shown then). A program that has
+   the pixels' address draws until it gives it back. */
+#define BITMAP_METHODS(class)                                                                   \
+BELLA_METHOD(class, FillRect, pHidd_BitMap_DrawRect)                                            \
+BELLA_METHOD(class, PutTemplate, pHidd_BitMap_PutTemplate)                                      \
+BELLA_METHOD(class, PutPattern, pHidd_BitMap_PutPattern)                                        \
+BELLA_METHOD(class, PutImage, pHidd_BitMap_PutImage)                                            \
+BELLA_METHOD(class, PutAlphaImage, pHidd_BitMap_PutAlphaImage)                                  \
+BELLA_METHOD(class, PutAlphaTemplate, pHidd_BitMap_PutAlphaTemplate)                            \
+CPU_METHOD(class, GetImage, pHidd_BitMap_GetImage)                                              \
+CPU_METHOD(class, PutImageLUT, pHidd_BitMap_PutImageLUT)                                        \
+VOID class ## __Hidd_BitMap__PutPixel(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutPixel *msg) \
+{                                                                                               \
+    DATA_ ## class *data = OOP_INST_DATA(cl, o);                                                \
+                                                                                                \
+    if (!CPUPutPixel(XSD(cl), data->pixels, data->bytesperrow, data->bytesperpix, msg->x, msg->y, msg->pixel)) \
+    {                                                                                           \
+        CPUDraws(XSD(cl));                                                                      \
+        OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);                                                 \
+        CPUDrawn(XSD(cl));                                                                      \
+    }                                                                                           \
+}                                                                                               \
+HIDDT_Pixel class ## __Hidd_BitMap__GetPixel(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_GetPixel *msg) \
+{                                                                                               \
+    HIDDT_Pixel pixel;                                                                          \
+                                                                                                \
+    CPUDraws(XSD(cl));                                                                          \
+    pixel = OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);                                             \
+    CPUDrawn(XSD(cl));                                                                          \
+    return pixel;                                                                               \
+}                                                                                               \
+BOOL class ## __Hidd_BitMap__ObtainDirectAccess(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_ObtainDirectAccess *msg) \
+{                                                                                               \
+    CPUDraws(XSD(cl));                                                                          \
+    if (OOP_DoSuperMethod(cl, o, (OOP_Msg)msg))                                                 \
+        return TRUE;                                                                            \
+    CPUDrawn(XSD(cl));                                                                          \
+    return FALSE;                                                                               \
+}                                                                                               \
+VOID class ## __Hidd_BitMap__ReleaseDirectAccess(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_ReleaseDirectAccess *msg) \
+{                                                                                               \
+    OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);                                                     \
+    CPUDrawn(XSD(cl));                                                                          \
+}
+
+BITMAP_METHODS(IrisGfxBM)
+BITMAP_METHODS(IrisGfxMemBM)
+
+/* ---------------------------------------------------------------- */
+/* The bitmaps that aren't screens                                   */
+/* ---------------------------------------------------------------- */
+
+/* What Bella needs to know, asked once. `foreign` stays as it is. */
+static void MemBMLook(OOP_Class *cl, OOP_Object *o, struct IrisGfxMemBMData *data)
+{
+    OOP_Object *pf = NULL;
+    IPTR buffer = 0, bpr = 0, bpp = 0, height = 0;
+    OOP_MethodID get = OOP_GetMethodID(IID_Root, moRoot_Get);
+    struct pRoot_Get msg = { get, aHidd_ChunkyBM_Buffer, &buffer };
+
+    OOP_DoSuperMethod(cl, o, (OOP_Msg)&msg);        /* (ours would wait for her) */
+    OOP_GetAttr(o, aHidd_BitMap_BytesPerRow, &bpr);
+    OOP_GetAttr(o, aHidd_BitMap_Height, &height);
+    OOP_GetAttr(o, aHidd_BitMap_PixFmt, (IPTR *)&pf);
+    if (pf)
+        OOP_GetAttr(pf, aHidd_PixFmt_BytesPerPixel, &bpp);
+    data->pixels      = pf && (bpp == 1 || bpp == 2 || bpp == 4) ? (UBYTE *)buffer : NULL;
+    data->bytesperrow = bpr;
+    data->bytesperpix = bpp;
+    data->size        = bpr * height;
+    data->pixfmt      = pf;
+}
+
+OOP_Object *IrisGfxMemBM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New *msg)
+{
+    o = (OOP_Object *)OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+    if (o)
+    {
+        struct IrisGfxMemBMData *data = OOP_INST_DATA(cl, o);
+
+        data->foreign = FindTagItem(aHidd_ChunkyBM_Buffer, msg->attrList) != NULL;
+        MemBMLook(cl, o, data);
+    }
+    return o;
+}
+
+VOID IrisGfxMemBM__Root__Dispose(OOP_Class *cl, OOP_Object *o, OOP_Msg msg)
+{
+    struct IrisGfx_staticdata *xsd = XSD(cl);
+
+    CPUDraws(xsd);
+    OOP_DoSuperMethod(cl, o, msg);
+    CPUDrawn(xsd);
+}
+
+/* Who asks for the pixels' address reads or writes them (the base class, copying) */
+VOID IrisGfxMemBM__Root__Get(OOP_Class *cl, OOP_Object *o, struct pRoot_Get *msg)
+{
+    if (msg->attrID == aHidd_ChunkyBM_Buffer)
+    {
+        CPUDraws(XSD(cl));
+        CPUDrawn(XSD(cl));
+    }
+    OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+}
+
+/* Another size or format, other memory: the base class may free the old one */
+VOID IrisGfxMemBM__Root__Set(OOP_Class *cl, OOP_Object *o, struct pRoot_Set *msg)
+{
+    struct IrisGfxMemBMData *data = OOP_INST_DATA(cl, o);
+
+    CPUDraws(XSD(cl));
+    OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);
+    if (FindTagItem(aHidd_ChunkyBM_Buffer, msg->attrList))
+        data->foreign = TRUE;
+    MemBMLook(cl, o, data);
+    CPUDrawn(XSD(cl));
+}

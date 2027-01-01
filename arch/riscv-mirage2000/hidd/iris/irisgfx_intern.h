@@ -164,6 +164,10 @@ struct IrisGfx_staticdata
     UBYTE                   bella;              /* the blitter is there (and screens are in main memory) */
     UBYTE                   bellamix;           /* ... and mixes colours */
     UBYTE                   vblank;             /* the pictures drive graphics.library's top-of-frame server */
+
+    /* Bella works while the CPU goes on (irisgfx_bella.c). All of these only change under Forbid(). */
+    ULONG                   jobs, jobsdone;     /* given to her; known to be done */
+    LONG                    cpudraws;           /* so many are drawing with the CPU, or hold a bitmap's address */
 };
 
 struct IrisGfxBase
@@ -184,7 +188,7 @@ struct IrisGfxDisplayData
 
 struct IrisGfxBitMapData
 {
-    UBYTE       *fast;          /* the pixels AROS draws, in fast RAM (the base class's buffer) */
+    UBYTE       *pixels;        /* the pixels AROS draws, in fast RAM (the base class's buffer) */
     UBYTE       *chip;          /* only for an Iris that can't read main memory: a copy in chip RAM */
     ULONG       chipsize;
     LONG        width, height;
@@ -202,7 +206,11 @@ struct IrisGfxBitMapData
 
 struct IrisGfxMemBMData
 {
-    int unused;
+    UBYTE       *pixels;        /* the base class's buffer; NULL: nothing Bella could use */
+    ULONG       bytesperrow, size;
+    UBYTE       bytesperpix;
+    UBYTE       foreign;        /* the memory is somebody else's: they may use it at any time */
+    OOP_Object  *pixfmt;
 };
 
 /* What Bella has to know of a bitmap */
@@ -210,6 +218,7 @@ struct BellaBitMap
 {
     UBYTE       *pixels;
     ULONG       bytesperrow, bytesperpix;
+    ULONG       size;           /* of the memory the pixels are in; 0: not the driver's own */
     OOP_Object  *pixfmt;
 };
 
@@ -243,6 +252,9 @@ void IrisUpdateRect(struct IrisGfxBitMapData *data, LONG x, LONG y, LONG w, LONG
 /* irisgfx_bella.c: TRUE if she has drawn it */
 BOOL BellaPresent(void);
 BOOL BellaMixes(void);
+/* Around everything the CPU does to a bitmap's pixels: Bella has finished, and waits for nobody meanwhile */
+void CPUDraws(struct IrisGfx_staticdata *xsd);
+void CPUDrawn(struct IrisGfx_staticdata *xsd);
 BOOL BellaFillRect(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_DrawRect *msg);
 BOOL BellaPutTemplate(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutTemplate *msg);
 BOOL BellaPutPattern(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_PutPattern *msg);
