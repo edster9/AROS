@@ -31,17 +31,17 @@
 
 #include LC_LIBDEFS_FILE
 
-/* From how many pixels on is she faster than the CPU? Measured on the board (the
-   Mirage 2000 project's sw/bellabench, and MirageMark): 16 x 16 pixels take her 8 us;
-   the CPU 5, or 17 if they weren't in one of its caches. Through a mask the CPU
-   looks at every pixel. */
-#define BELLA_MIN_FILL      320
-#define BELLA_MIN_COPY      256
+/* From which size on is she faster than the CPU? Measured on the board, each drawing at another place
+   (the Mirage 2000 project's sw/boardtests/smallops and mixcheck; 2027-01-01). What a fill costs the CPU are
+   the cache lines it has to fetch, 0.35 us each, more than the pixels: 8 x 8 pixels 9.3 us, she 6.6; a line of
+   50 pixels down 20 us, she 10.5, but across both 6. Through a mask the CPU looks at every pixel. */
+#define BELLA_MIN_FILL      12              /* cache lines */
+#define BELLA_MIN_COPY      48              /* pixels, as all the following */
 #define BELLA_MIN_STENCIL   128
 #define BELLA_MIN_CUTOUT    16
-#define BELLA_MIN_MIX       320             /* see-through pictures (sw/boardtests/mixcheck) */
-#define BELLA_MIN_SMOOTH    200             /* smooth text */
-#define BELLA_MIN_REORDER   560             /* pictures with their bytes in another order */
+#define BELLA_MIN_MIX       40              /* see-through pictures */
+#define BELLA_MIN_SMOOTH    16              /* smooth text */
+#define BELLA_MIN_REORDER   80              /* pictures with their bytes in another order */
 
 #define BELLA_LINE_BYTES    4096            /* what she copies while the beam draws a line (14.8 us); measured: 4500 */
 #define BELLA_MAX_ROW       8000            /* bytes */
@@ -90,36 +90,77 @@ static BOOL area_ok(const struct area *a)
            a->at < BELLA_MEMORY && size < BELLA_MEMORY && a->at + size <= BELLA_MEMORY;
 }
 
-static void area_cache(const struct area *a, ULONG command)
+/* Written back: what she reads is in memory */
+static void area_clean(const struct area *a)
 {
     ULONG at = a->at, rows = a->rows, line;
 
     for (; rows; rows--, at += a->stride)
         for (line = at & ~(ULONG)(DCACHE_LINE - 1); line < at + a->bytes; line += DCACHE_LINE)
-            dcache_line(line, command);
+            dcache_line(line, CCTL_L1D_VA_WB);
 }
 
-/* Get the cache out of her way: `dst` written back and forgotten, what she reads written back.
-   A line costs 26 ns, there or not. Writing back the whole cache takes 1.3 us and what
-   it has to write; forgetting all of it costs more: the CPU reads again what it needs. */
-static void cache_ready(const struct area *dst, const struct area *src, const struct area *mask)
+/* Nothing of what she writes may stay in the cache. `whole`: she writes all of the rectangle's pixels; then a
+   line that's all hers is just forgotten. One with other pixels in it, too, is written back before, in two
+   steps: the one command for both (VA_WBINVAL) sometimes leaves a changed line as it is, if the cache has
+   other changed ones in the same place (sw/boardtests/stale: 1 in 35), and it would be written over her
+   pixels later. A line that has just been written back is always forgotten. */
+static void area_forget(const struct area *a, BOOL whole)
+{
+    ULONG at = a->at, rows = a->rows, line;
+
+    for (; rows; rows--, at += a->stride)
+        for (line = at & ~(ULONG)(DCACHE_LINE - 1); line < at + a->bytes; line += DCACHE_LINE)
+        {
+            if (whole && line >= at && line + DCACHE_LINE <= at + a->bytes)
+                dcache_line(line, CCTL_L1D_VA_INVAL);
+            else
+            {
+                dcache_line(line, CCTL_L1D_VA_WB);
+                dcache_line(line, CCTL_L1D_VA_WBINVAL);
+            }
+        }
+}
+
+/* Has it all arrived? The last line written back can stay in the CPU for a microsecond and more. A `fence`
+   sees to it, but on the A25 it empties the whole data cache: the CPU, which goes on while she works, would
+   read everything again (0.2 us for 32 bytes). So: a line of our own is written back after all the others,
+   and read again. There's one road to memory; when the answer comes, all of them are there
+   (sw/boardtests/barriercheck). Forbid() is on. */
+static ULONG own_line[2 * DCACHE_LINE / sizeof(ULONG)];
+
+static inline void cache_arrived(void)
+{
+    volatile ULONG *own = (volatile ULONG *)(((ULONG)own_line + DCACHE_LINE - 1) & ~(ULONG)(DCACHE_LINE - 1));
+
+    *own = *own + 1;
+    dcache_line((ULONG)own, CCTL_L1D_VA_WB);
+    dcache_line((ULONG)own, CCTL_L1D_VA_WBINVAL);
+    (void)*own;
+}
+
+/* Get the cache out of her way: what she reads written back, then `dst` forgotten (they may overlap).
+   A command costs 26 ns, whether the line is there or not. Writing back the whole cache takes 1.3 us and
+   what it has to write; forgetting all of it costs more: the CPU reads again what it needs. */
+static void cache_ready(const struct area *dst, const struct area *src, const struct area *mask, BOOL whole)
 {
     if (area_lines(dst) >= DCACHE_SIZE / DCACHE_LINE)
+    {
         dcache_clean_forget_all();              /* more lines than the cache has */
+        __asm__ volatile("fence" : : : "memory");
+        return;
+    }
+    if ((src ? area_lines(src) : 0) + (mask ? area_lines(mask) : 0) >= DCACHE_CLEAN_ALL)
+        dcache_clean_all();
     else
     {
-        if ((src ? area_lines(src) : 0) + (mask ? area_lines(mask) : 0) >= DCACHE_CLEAN_ALL)
-            dcache_clean_all();
-        else
-        {
-            if (src)
-                area_cache(src, CCTL_L1D_VA_WB);
-            if (mask)
-                area_cache(mask, CCTL_L1D_VA_WB);
-        }
-        area_cache(dst, CCTL_L1D_VA_WBINVAL);
+        if (src)
+            area_clean(src);
+        if (mask)
+            area_clean(mask);
     }
-    __asm__ volatile("fence" : : : "memory");
+    area_forget(dst, whole);
+    cache_arrived();
 }
 
 static inline ULONG log2_bytes(ULONG bytesperpix)
@@ -359,11 +400,11 @@ static BOOL BellaFill(struct IrisGfx_staticdata *xsd, const struct BellaBitMap *
 {
     struct area dst;
 
-    if (w * h < BELLA_MIN_FILL || !bitmap_area(bm, x, y, w, h, &dst))
+    if (!bitmap_area(bm, x, y, w, h, &dst) || area_lines(&dst) < BELLA_MIN_FILL)
         return FALSE;
 
     Forbid();
-    cache_ready(&dst, NULL, NULL);
+    cache_ready(&dst, NULL, NULL, TRUE);
     job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, dst.stride);
@@ -413,7 +454,7 @@ static BOOL BellaCopy(struct IrisGfx_staticdata *xsd, const struct BellaBitMap *
     }
 
     Forbid();
-    cache_ready(&dst, &src, mask ? &m : NULL);
+    cache_ready(&dst, &src, mask ? &m : NULL, !mask);
     job_place(xsd);
     bella_write(BELLA_DST, dst_at);
     bella_write(BELLA_STRIDES, (ULONG)src_by << 16 | ((ULONG)dst_by & 0xFFFF));
@@ -446,7 +487,7 @@ static BOOL BellaPicture(struct IrisGfx_staticdata *xsd, const UBYTE *pixels, LO
         return FALSE;
 
     Forbid();
-    cache_ready(&dst, &src, NULL);
+    cache_ready(&dst, &src, NULL, !mix);
     job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, (ULONG)src.stride << 16 | dst.stride);
@@ -465,7 +506,7 @@ static void copy_rows(struct IrisGfx_staticdata *xsd, const struct BellaBitMap *
 
     if (!bitmap_area(from, sx, sy, w, h, &src) || !bitmap_area(to, x, y, w, h, &dst))
         return;                                     /* (can't be: they are parts of what was checked) */
-    cache_ready(&dst, &src, NULL);
+    cache_ready(&dst, &src, NULL, TRUE);
     job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, (ULONG)src.stride << 16 | dst.stride);
@@ -563,7 +604,7 @@ static BOOL BellaTemplate(struct IrisGfx_staticdata *xsd, const struct BellaBitM
         return FALSE;
 
     Forbid();
-    cache_ready(&dst, NULL, &m);
+    cache_ready(&dst, NULL, &m, FALSE);
     job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, dst.stride);
@@ -592,7 +633,7 @@ static BOOL BellaAlphaTemplate(struct IrisGfx_staticdata *xsd, const struct Bell
         return FALSE;
 
     Forbid();
-    cache_ready(&dst, NULL, &m);
+    cache_ready(&dst, NULL, &m, FALSE);
     job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, dst.stride);
@@ -628,7 +669,7 @@ static BOOL BellaPattern(struct IrisGfx_staticdata *xsd, const struct BellaBitMa
     }
 
     Forbid();
-    cache_ready(&dst, NULL, NULL);
+    cache_ready(&dst, NULL, NULL, FALSE);
     job_place(xsd);
     bella_write(BELLA_DST, dst.at);
     bella_write(BELLA_STRIDES, dst.stride);
@@ -654,7 +695,7 @@ BOOL BellaFillRect(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_DrawRect *m
     struct BellaBitMap bm;
     LONG w = msg->maxX - msg->minX + 1, h = msg->maxY - msg->minY + 1;
 
-    return GC_DRMD(msg->gc) == vHidd_GC_DrawMode_Copy && w > 0 && h > 0 && w * h >= BELLA_MIN_FILL &&
+    return GC_DRMD(msg->gc) == vHidd_GC_DrawMode_Copy && w > 0 && h > 0 &&
            BellaGetBitMap(cl, o, &bm) && BellaFill(XSD(cl), &bm, msg->minX, msg->minY, w, h, GC_FG(msg->gc));
 }
 

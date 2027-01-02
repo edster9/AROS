@@ -113,9 +113,10 @@ static inline ULONG iris_read(ULONG reg)
 #define DCACHE_SIZE         32768
 #define DCACHE_LINE         32
 #define DCACHE_CLEAN_ALL    64              /* from this many lines on, writing all of it back is quicker (1.3 us) */
+#define CCTL_L1D_VA_INVAL   0               /* forget the line at this address, changed or not */
 #define CCTL_L1D_VA_WB      1               /* write the line at this address back */
-#define CCTL_L1D_VA_WBINVAL 2               /* ... and forget it */
-#define CCTL_L1D_WBINVAL_ALL 6              /* write everything back and forget it */
+#define CCTL_L1D_VA_WBINVAL 2               /* ... and forget it (not reliably, if it was changed: irisgfx_bella.c) */
+#define CCTL_L1D_WBINVAL_ALL 6              /* write everything back and forget it: a `fence` does that, too */
 #define CCTL_L1D_WB_ALL     7               /* write everything back (nothing is forgotten) */
 
 static inline void dcache_line(ULONG addr, ULONG command)
