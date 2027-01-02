@@ -26,6 +26,7 @@
 #include <exec/memory.h>
 #include <hidd/gfx.h>
 #include <oop/oop.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "irisgfx_intern.h"
@@ -397,8 +398,221 @@ static inline BOOL CPUPutPixel(struct IrisGfx_staticdata *xsd, UBYTE *pixels, UL
     return free;
 }
 
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+
+/* Lines and circles: the base class's (pixel for pixel), but without two method calls for each of them */
+struct canvas
+{
+    UBYTE               *pixels;
+    LONG                bytesperrow;
+    ULONG               bytesperpix;
+    struct Rectangle    *clip;              /* NULL: it's known to be inside */
+    HIDDT_Pixel         mask;
+    ULONG               mode;
+    BOOL                copy;               /* the pixel, and nothing of what's there */
+};
+
+static BOOL canvas_ready(struct canvas *c, OOP_Object *gc, UBYTE *pixels, ULONG bytesperrow, ULONG bytesperpix,
+                         LONG x1, LONG y1, LONG x2, LONG y2)
+{
+    struct Rectangle *clip = GC_DOCLIP(gc);
+
+    if (!pixels || (bytesperpix != 4 && bytesperpix != 2 && bytesperpix != 1))
+        return FALSE;
+    c->pixels      = pixels;
+    c->bytesperrow = bytesperrow;
+    c->bytesperpix = bytesperpix;
+    c->clip        = clip && (x1 < clip->MinX || y1 < clip->MinY || x2 > clip->MaxX || y2 > clip->MaxY) ? clip : NULL;
+    c->mask        = GC_COLMASK(gc);
+    c->mode        = GC_DRMD(gc);
+    c->copy        = c->mode == vHidd_GC_DrawMode_Copy && c->mask == ~0;
+    return TRUE;
+}
+
+static inline void put(UBYTE *at, ULONG bytesperpix, HIDDT_Pixel pixel)
+{
+    if (bytesperpix == 4)
+        *(ULONG *)at = pixel;
+    else if (bytesperpix == 2)
+        *(UWORD *)at = pixel;
+    else
+        *at = pixel;
+}
+
+static inline void canvas_plot(const struct canvas *c, LONG x, LONG y, HIDDT_Pixel src)
+{
+    UBYTE *at;
+
+    if (c->clip && (x < c->clip->MinX || x > c->clip->MaxX || y < c->clip->MinY || y > c->clip->MaxY))
+        return;
+    at = c->pixels + y * c->bytesperrow + x * (LONG)c->bytesperpix;
+    if (!c->copy)
+    {
+        HIDDT_Pixel dest = c->bytesperpix == 4 ? *(ULONG *)at : c->bytesperpix == 2 ? *(UWORD *)at : *at, val = 0;
+
+        if (c->mode & 1) val |= src & dest;
+        if (c->mode & 2) val |= src & ~dest;
+        if (c->mode & 4) val |= ~src & dest;
+        if (c->mode & 8) val |= ~src & ~dest;
+        src = (val & c->mask) | (dest & ~c->mask);
+    }
+    put(at, c->bytesperpix, src);
+}
+
+static BOOL CPUDrawLine(struct IrisGfx_staticdata *xsd, UBYTE *pixels, ULONG bytesperrow, ULONG bytesperpix, struct pHidd_BitMap_DrawLine *msg)
+{
+    OOP_Object  *gc = msg->gc;
+    struct canvas c;
+    LONG        x = msg->x1, y = msg->y1, s1 = msg->x2 > msg->x1 ? 1 : -1, s2 = msg->y2 > msg->y1 ? 1 : -1;
+    LONG        dx = abs(msg->x2 - msg->x1), dy = abs(msg->y2 - msg->y1), i, d, incrE, incrNE;
+    LONG        minx = min(msg->x1, msg->x2), maxx = max(msg->x1, msg->x2), miny = min(msg->y1, msg->y2), maxy = max(msg->y1, msg->y2);
+    BOOL        flat = dx >= dy, opaque = (GC_COLEXP(gc) & vHidd_GC_ColExp_Opaque) != 0;
+    HIDDT_Pixel fg = GC_FG(gc), bg = GC_BG(gc);
+    UWORD       pattern = GC_LINEPAT(gc), bit = 1 << GC_LINEPATCNT(gc);
+
+    if (!canvas_ready(&c, gc, pixels, bytesperrow, bytesperpix, minx, miny, maxx, maxy))
+        return FALSE;
+    if (c.clip && (minx > c.clip->MaxX || maxx < c.clip->MinX || miny > c.clip->MaxY || maxy < c.clip->MinY))
+        return TRUE;                                            /* all of it is outside */
+    if (!flat)
+    {
+        d  = dx;
+        dx = dy;
+        dy = d;
+    }
+    d      = 2 * dy - dx;
+    incrE  = 2 * dy;
+    incrNE = 2 * (dy - dx);
+
+    CPUDraws(xsd);
+    if (c.copy && !c.clip && pattern == 0xFFFF)
+    {
+        /* The usual line */
+        UBYTE *at = pixels + y * (LONG)bytesperrow + x * (LONG)bytesperpix;
+        LONG  across = s1 * (LONG)bytesperpix, down = s2 * (LONG)bytesperrow;
+        LONG  straight = flat ? across : down, diagonal = across + down;
+
+        if (bytesperpix == 4)
+            for (i = dx; i >= 0; i--)
+            {
+                *(ULONG *)at = fg;
+                if (d < 0)
+                    at += straight, d += incrE;
+                else
+                    at += diagonal, d += incrNE;
+            }
+        else
+            for (i = dx; i >= 0; i--)
+            {
+                put(at, bytesperpix, fg);
+                if (d < 0)
+                    at += straight, d += incrE;
+                else
+                    at += diagonal, d += incrNE;
+            }
+    }
+    else
+        for (i = dx; i >= 0; i--)
+        {
+            if (pattern & bit)
+                canvas_plot(&c, x, y, fg);
+            else if (opaque)
+                canvas_plot(&c, x, y, bg);
+            if (!(bit >>= 1))
+                bit = 1 << 15;
+            if (d < 0)
+            {
+                if (flat)
+                    x += s1;
+                else
+                    y += s2;
+                d += incrE;
+            }
+            else
+            {
+                x += s1;
+                y += s2;
+                d += incrNE;
+            }
+        }
+    CPUDrawn(xsd);
+    return TRUE;
+}
+
+/* The four points of a circle, in the base class's order; those on an axis twice (inverting ones are gone again) */
+static inline void canvas_plot4(const struct canvas *c, LONG mx, LONG my, LONG x, LONG y, HIDDT_Pixel fg)
+{
+    canvas_plot(c, mx + x, my + y, fg);
+    canvas_plot(c, mx + x, my - y, fg);
+    canvas_plot(c, mx - x, my + y, fg);
+    canvas_plot(c, mx - x, my - y, fg);
+}
+
+static BOOL CPUDrawEllipse(struct IrisGfx_staticdata *xsd, UBYTE *pixels, ULONG bytesperrow, ULONG bytesperpix, struct pHidd_BitMap_DrawEllipse *msg)
+{
+    OOP_Object  *gc = msg->gc;
+    struct canvas c;
+    HIDDT_Pixel fg = GC_FG(gc);
+    WORD        x = msg->rx, y = 0;
+    LONG        t1 = msg->rx * msg->rx, t2 = t1 << 1, t3 = t2 << 1;
+    LONG        t4 = msg->ry * msg->ry, t5 = t4 << 1, t6 = t5 << 1;
+    LONG        t7 = msg->rx * t5, t8 = t7 << 1, t9 = 0;
+    LONG        d1 = t2 - t7 + (t4 >> 1), d2 = (t1 >> 1) - t8 + t5;     /* as the base class, where big ones overflow, too */
+    LONG        rx = abs(msg->rx), ry = abs(msg->ry);
+
+    if (rx > 200 || ry > 200 ||
+        !canvas_ready(&c, gc, pixels, bytesperrow, bytesperpix, msg->x - rx, msg->y - ry, msg->x + rx, msg->y + ry))
+        return FALSE;
+    CPUDraws(xsd);
+    while (d2 < 0)                  /* till slope = -1 */
+    {
+        canvas_plot4(&c, msg->x, msg->y, x, y, fg);
+        y++;
+        t9 += t3;
+        if (d1 < 0)
+        {
+            d1 += t9 + t2;
+            d2 += t9;
+        }
+        else
+        {
+            x--;
+            t8 -= t6;
+            d1 += t9 + t2 - t8;
+            d2 += t9 + t5 - t8;
+        }
+    }
+    do
+    {
+        canvas_plot4(&c, msg->x, msg->y, x, y, fg);
+        x--;
+        t8 -= t6;
+        if (d2 < 0)
+        {
+            y++;
+            t9 += t3;
+            d2 += t9 + t5 - t8;
+        }
+        else
+            d2 += t5 - t8;
+    } while (x >= 0);
+    CPUDrawn(xsd);
+    return TRUE;
+}
+
 #define DATA_IrisGfxBM      struct IrisGfxBitMapData
 #define DATA_IrisGfxMemBM   struct IrisGfxMemBMData
+
+/* (What the base class draws instead, it draws with PutPixel: no guard needed) */
+#define CPU_SHAPE(class, method, msgtype)                                                       \
+VOID class ## __Hidd_BitMap__ ## method(OOP_Class *cl, OOP_Object *o, struct msgtype *msg)      \
+{                                                                                               \
+    DATA_ ## class *data = OOP_INST_DATA(cl, o);                                                \
+                                                                                                \
+    if (!CPU ## method(XSD(cl), data->pixels, data->bytesperrow, data->bytesperpix, msg))       \
+        OOP_DoSuperMethod(cl, o, (OOP_Msg)msg);                                                 \
+}
 
 /* For screens, and for bitmaps that aren't (a window drawn first and shown then). A program that has
    the pixels' address draws until it gives it back. */
@@ -422,6 +636,8 @@ VOID class ## __Hidd_BitMap__PutPixel(OOP_Class *cl, OOP_Object *o, struct pHidd
         CPUDrawn(XSD(cl));                                                                      \
     }                                                                                           \
 }                                                                                               \
+CPU_SHAPE(class, DrawLine, pHidd_BitMap_DrawLine)                                               \
+CPU_SHAPE(class, DrawEllipse, pHidd_BitMap_DrawEllipse)                                         \
 HIDDT_Pixel class ## __Hidd_BitMap__GetPixel(OOP_Class *cl, OOP_Object *o, struct pHidd_BitMap_GetPixel *msg) \
 {                                                                                               \
     HIDDT_Pixel pixel;                                                                          \
