@@ -1091,15 +1091,8 @@ int _CopyClipRectsToClipRects(struct Layer * l,
       if (covered >= area)
         continue;
 
-      if (l->BackFill == LAYERS_NOBACKFILL || NULL == (uncovered = NewRegion()))
-      {
-        /* nothing will paint it: at least do not show stale memory */
-        BltBitMap(_cr->BitMap, 0, 0, _cr->BitMap, 0, 0,
-                  _cr->bounds.MaxX - _cr->bounds.MinX + 1 + ALIGN_CLIPRECT,
-                  _cr->bounds.MaxY - _cr->bounds.MinY + 1,
-                  0x000, 0xff, NULL);
+      if (NULL == (uncovered = NewRegion()))
         continue;
-      }
 
       OrRectRegion(uncovered, &_cr->bounds);
       for (ocr = oldcr; NULL != ocr; ocr = ocr->Next)
@@ -1124,6 +1117,20 @@ int _CopyClipRectsToClipRects(struct Layer * l,
         bmrect.MaxX = screenrect.MaxX - _cr->bounds.MinX + CR_BMOFFX(_cr);
         bmrect.MaxY = screenrect.MaxY - _cr->bounds.MinY + CR_BMOFFY(_cr);
 
+        if (l->BackFill == LAYERS_NOBACKFILL)
+        {
+          /*
+           * Nothing will paint it: at least do not show stale memory. Only
+           * there: the bitmap may be the layer's surface, which holds the
+           * pixels of the other ClipRects, too.
+           */
+          BltBitMap(_cr->BitMap, bmrect.MinX, bmrect.MinY,
+                    _cr->BitMap, bmrect.MinX, bmrect.MinY,
+                    bmrect.MaxX - bmrect.MinX + 1,
+                    bmrect.MaxY - bmrect.MinY + 1,
+                    0x000, 0xff, NULL);
+        }
+        else
         {
           struct HookRastPort hrp;
 
