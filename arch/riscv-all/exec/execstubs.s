@@ -64,8 +64,61 @@ cname:                                          ; \
 #ifdef  UseExecstubs
 	STUB(AROS_SLIB_ENTRY(Disable,Exec,20),AROS_CSYMNAME(_Exec_20_Disable))
 	STUB(AROS_SLIB_ENTRY(Enable,Exec,21),AROS_CSYMNAME(_Exec_21_Enable))
+#if defined(__AROSEXEC_SMP__)
 	STUB(AROS_SLIB_ENTRY(Forbid,Exec,22),AROS_CSYMNAME(_Exec_22_Forbid))
 	STUB(AROS_SLIB_ENTRY(Permit,Exec,23),AROS_CSYMNAME(_Exec_23_Permit))
+#else
+	/*
+	    With one CPU, Forbid() and Permit() are a few instructions, and they
+	    are called very often: every semaphore, list and allocation. One
+	    register is enough, so nothing else has to be saved. (a0: SysBase)
+
+	    TDNestCnt needs no atomic operation. An interrupt between the load
+	    and the store leaves it as it was. If it switches to another task
+	    (possible only at -1), it is -1 again when this one goes on.
+	*/
+	.globl	AROS_SLIB_ENTRY(Forbid,Exec,22)
+	.type	AROS_SLIB_ENTRY(Forbid,Exec,22), %function
+AROS_SLIB_ENTRY(Forbid,Exec,22):
+	addi	sp, sp, -16
+	REG_S	t0, 0(sp)
+	lb	t0, TDNestCnt(a0)
+	addi	t0, t0, 1
+	sb	t0, TDNestCnt(a0)
+	REG_L	t0, 0(sp)
+	addi	sp, sp, 16
+	ret
+
+	/*
+	    Only if a task switch had to wait (SFF_AttnSwitch, bit 15) there is
+	    more to do: the C function does all of it, the decrement too.
+	*/
+	.globl	AROS_SLIB_ENTRY(Permit,Exec,23)
+	.type	AROS_SLIB_ENTRY(Permit,Exec,23), %function
+AROS_SLIB_ENTRY(Permit,Exec,23):
+	addi	sp, sp, -16
+	REG_S	t0, 0(sp)
+	lb	t0, TDNestCnt(a0)
+	addi	t0, t0, -1
+	sb	t0, TDNestCnt(a0)
+	bgez	t0, 1f
+	lhu	t0, SysFlags(a0)
+	srli	t0, t0, 15
+	bnez	t0, 2f
+1:
+	REG_L	t0, 0(sp)
+	addi	sp, sp, 16
+	ret
+2:
+	lb	t0, TDNestCnt(a0)
+	addi	t0, t0, 1
+	sb	t0, TDNestCnt(a0)
+	REG_L	t0, 0(sp)
+	addi	sp, sp, 16
+	j	exec_PermitSwitch
+
+	STUB(exec_PermitSwitch,AROS_CSYMNAME(_Exec_23_Permit))
+#endif
 
 	STUB(AROS_SLIB_ENTRY(ObtainSemaphore,Exec,94),AROS_CSYMNAME(_Exec_94_ObtainSemaphore))
 	STUB(AROS_SLIB_ENTRY(ReleaseSemaphore,Exec,95),AROS_CSYMNAME(_Exec_95_ReleaseSemaphore))
